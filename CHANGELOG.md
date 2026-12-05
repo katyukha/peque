@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`Migrator.status()` failed for a role without CREATE on the schema**
+  (`peque:migrate`), even once the version table existed: it ran
+  `CREATE TABLE IF NOT EXISTS`, which PostgreSQL checks against that privilege.
+  It now only reads: it takes no lock, creates nothing, and reports every
+  migration as pending when the table does not exist yet.
+- **A lost connection inside `transaction()` or `savepoint()` hid the error
+  that reported it.** The failure cleanup sent `ROLLBACK` on the dead
+  connection, and its "no connection to the server" error replaced the
+  original. The cleanup now sends nothing when the connection is lost: the
+  server has already rolled the transaction back.
+
 ---
 
 ## [0.4.0] - 2026-11-06

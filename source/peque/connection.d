@@ -955,7 +955,10 @@ struct Connection {
             exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
         else static if (isolation == IsolationLevel.serializable)
             exec("BEGIN ISOLATION LEVEL SERIALIZABLE");
-        scope(failure) tx.rollback();
+        // On a lost connection (PQTRANS_UNKNOWN) send nothing: the server
+        // ended the transaction with the link, and a ROLLBACK sent anyway
+        // throws, which in scope(failure) replaces the caller's exception.
+        scope(failure) if (transactionStatus() != PQTRANS_UNKNOWN) tx.rollback();
         static if (onSuccess == OnSuccess.commit)
             scope(success) tx.commit();
         else
@@ -1026,7 +1029,8 @@ struct Transaction {
             scope T delegate(ref Transaction) fun) {
         auto name = "sp_%d".format(_spCounter++);
         _conn.exec("SAVEPOINT " ~ name);
-        scope(failure) {
+        // Nothing to undo on a lost connection; see transaction().
+        scope(failure) if (_conn.transactionStatus() != PQTRANS_UNKNOWN) {
             _conn.exec("ROLLBACK TO SAVEPOINT " ~ name);
             _conn.exec("RELEASE SAVEPOINT " ~ name);
         }

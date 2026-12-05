@@ -296,6 +296,72 @@ unittest {
     assert(res[0][0].get!(string[]) == ["a", "b"]);  // 'c' not committed
 }
 
+// A server error inside a savepoint aborts the whole transaction, and
+// ROLLBACK TO SAVEPOINT is then the one statement PostgreSQL accepts. The
+// enclosing transaction must carry on and commit, and the caller must see the
+// server's error alone: a cleanup statement that failed would replace it
+// (scope(failure)) or be chained onto it as `next` (scope(exit)).
+unittest {
+    import peque.exception: QueryServerError;
+
+    auto c = makeConn();
+    c.exec(`DROP TABLE IF EXISTS peque_sp_server_error`);
+    c.exec(`CREATE TABLE peque_sp_server_error (v text PRIMARY KEY)`);
+    scope(exit) c.exec(`DROP TABLE IF EXISTS peque_sp_server_error`);
+
+    c.transaction((ref Transaction tx) {
+        tx.exec(`INSERT INTO peque_sp_server_error VALUES ('kept')`);
+        auto e = collectException!QueryServerError(
+            tx.savepoint((ref Transaction sp) {
+                sp.exec(`INSERT INTO peque_sp_server_error VALUES ('discarded')`);
+                sp.exec(`INSERT INTO peque_sp_server_error VALUES ('kept')`);
+            }));
+        assert(e !is null, "the unique violation did not reach the caller");
+        assert(e.sqlstate == "23505", "the cleanup replaced the error: " ~ e.msg);
+        assert(e.next is null, "the cleanup failed too: " ~ e.next.msg);
+        tx.exec(`INSERT INTO peque_sp_server_error VALUES ('after')`);
+    });
+
+    auto res = c.exec(
+        `SELECT ARRAY(SELECT v FROM peque_sp_server_error ORDER BY v)`);
+    assert(res[0][0].get!(string[]) == ["after", "kept"]);
+}
+
+// When the connection dies mid-transaction, the caller must get the error the
+// failing statement raised, untouched. The cleanup has nothing to do: the
+// server ended the transaction with the link. A cleanup statement sent anyway
+// throws, and a throwing scope(failure) replaces the caller's exception.
+unittest {
+    // Run `body` with the connection's backend terminated just before the
+    // statement it runs inside, and return what reached the caller.
+    static void check(string where,
+            void delegate(ref Connection c, void delegate(ref Transaction) stmt) body) {
+        auto c = makeConn();
+        auto killer = makeConn();
+        immutable pid = c.exec(`SELECT pg_backend_pid()`)[0][0].get!int;
+
+        Exception original;
+        auto got = collectException(body(c, (ref Transaction tx) {
+            // The timeout makes it wait until the backend is gone.
+            killer.execParams(`SELECT pg_terminate_backend($1, 5000)`, pid);
+            try tx.exec(`SELECT 1`);
+            catch (Exception e) { original = e; throw e; }
+        }));
+        assert(original !is null, where ~ ": the statement did not fail");
+        assert(got is original, where ~ ": the cleanup replaced the error: " ~ got.msg);
+        assert(got.next is null, where ~ ": the cleanup failed too: " ~ got.next.msg);
+    }
+
+    check("transaction()", (ref c, stmt) {
+        c.transaction((ref Transaction tx) { stmt(tx); });
+    });
+    check("savepoint()", (ref c, stmt) {
+        c.transaction((ref Transaction tx) {
+            tx.savepoint((ref Transaction sp) { stmt(sp); });
+        });
+    });
+}
+
 // Test IsolationLevel template parameter — verify the level is actually applied
 unittest {
     auto c = Connection(

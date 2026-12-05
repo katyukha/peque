@@ -89,9 +89,14 @@ if (Migrations.length > 0) {
     }
 
     // Return applied/pending status for every migration in the list.
+    //
+    // Reads only, so it takes no lock and creates nothing: a role that can
+    // read the version table may call it, and a database without the table
+    // has nothing applied.
     MigrationStatus[] status() {
-        ensureVersionTable(*_conn);
-        auto applied = loadApplied(*_conn, _namespace);
+        AppliedMigration[] applied;
+        if (versionTableExists(*_conn))
+            applied = loadApplied(*_conn, _namespace);
         _checkAppliedIntegrity(applied);
 
         string[int] appliedAt;

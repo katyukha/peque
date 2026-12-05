@@ -306,7 +306,9 @@ server parses and plans it once.
 ## Transactions
 
 `Connection.transaction()` runs a delegate inside a `BEGIN`/`COMMIT` block.
-On exception the transaction is always rolled back. The delegate receives a
+On exception the transaction is always rolled back. If the connection was lost,
+the server has already rolled it back, so peque sends nothing and you get the
+error that reported the loss. The delegate receives a
 `ref Transaction` handle that exposes `exec`, `execParams`, and `escapeString`
 but intentionally hides `commit()` and `rollback()` — making accidental early
 termination of the transaction a **compile-time error** rather than a silent
@@ -1363,6 +1365,10 @@ m.rollback(1);        // roll back the last applied migration (requires down())
 m.status();           // returns MigrationStatus[] with applied / pending info
 ```
 
+`status()` only reads: it takes no lock and never creates the version table, so
+a role that can merely read `__peque_migrations` may call it, for example from a
+health check.
+
 ### Integration with `peque:orm`
 
 The first migration can reuse `schemaSQL` to create all ORM-managed tables:
@@ -1649,22 +1655,40 @@ Retry-ability cuts across SQLSTATE classes, so it is a predicate rather than a
 branch of the tree:
 
 ```d
-foreach (attempt; 0 .. 3) {
+import core.thread: Thread;
+import core.time: msecs;
+import std.random: uniform;
+
+enum attempts = 3;
+foreach (attempt; 1 .. attempts + 1) {
     try {
-        conn.transaction!(OnSuccess.commit, IsolationLevel.serializable)((ref tx) { … });
+        // Borrow inside the loop: the pool replaces a connection whose borrow
+        // threw, so every attempt runs on a working one.
+        pool.borrow((ref Connection conn) {
+            conn.transaction!(OnSuccess.commit, IsolationLevel.serializable)((ref tx) { … });
+        });
         break;
     } catch (QueryServerError e) {
-        if (!e.isRetriable() || attempt == 2) throw e;
+        if (!e.isRetriable() || attempt == attempts) throw e;
     } catch (ConnectionError e) {
-        // The link is gone, so this needs a fresh connection rather than a
-        // replay on the same one — take one from the pool before retrying.
-        if (attempt == 2) throw e;
+        if (attempt == attempts) throw e;
     }
+    // Transactions that collided once collide again if they retry together,
+    // so wait a random time whose bound doubles with each attempt. Under
+    // vibe.d use vibe.core.core.sleep: Thread.sleep blocks every fiber.
+    Thread.sleep(uniform(0, 10 << attempt).msecs);
 }
 ```
 
 `ConnectionError` is a sibling of `QueryError`, not a subclass, so a loop that
 catches only `QueryServerError` will not see a dropped connection.
+
+A retry runs the whole delegate again, so anything it does outside the
+database, such as sending an email or calling another service, happens again
+too; making that safe is up to the caller. A connection lost during `COMMIT`
+is the same problem inside the database: the transaction may have committed
+before the link dropped, so retrying a `ConnectionError` is safe only for work
+that is safe to apply twice.
 
 `isRetriable()` covers serialization failures, deadlocks and lock timeouts,
 which can be retried on the same connection, plus connection-class failures,
