@@ -18,6 +18,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   connection, and its "no connection to the server" error replaced the
   original. The cleanup now sends nothing when the connection is lost: the
   server has already rolled the transaction back.
+- **A query larger than the socket's send buffer crashed or hung under
+  vibe.d** (`peque:vibe`, with `makeVibePool` or a non-blocking connection).
+  vibe-core cannot wait for a socket to become writable: the wait failed an
+  assertion in debug builds and never returned in release builds.
+  `VibeWaitStrategy` now polls the socket until it can send, letting other
+  fibers run in between.
+- **Running out of file descriptors during a query under vibe.d crashed the
+  process** (`peque:vibe`). The wait now throws `ConnectionError`.
 
 ---
 

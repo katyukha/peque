@@ -1,8 +1,9 @@
 /** Integration tests for the vibe.d fiber path.
   *
   * These are the only tests that exercise VibeWaitStrategy — the main-package
-  * async tests run on MockWS/PollWaitStrategy and never touch the
-  * FileDescriptorEvent mapping, the per-call fd dup, or the timed overload.
+  * async tests run on MockWS/PollWaitStrategy and never touch
+  * FileDescriptorEvent, the per-call fd dup, the polling write waits, or the
+  * timed overload.
   *
   * Every test body runs inside a vibe.d task via runVibeTest, which converts
   * fiber-side failures into ordinary unittest failures and guards against
@@ -161,6 +162,123 @@ unittest {
 }
 
 
+/// A query larger than the socket's send buffer: PQflush returns 1 and the
+/// connection waits for the socket to become readable or writable, which
+/// vibe-core cannot wait for.
+unittest {
+    import core.sys.posix.sys.socket: setsockopt, SOL_SOCKET, SO_SNDBUF;
+    import std.array: replicate;
+
+    static struct CountingWS {
+        int* sendWaits;
+        VibeWaitStrategy inner;
+
+        void wait(int fd, WaitMask mask) {
+            if (mask != WaitMask.read) ++*sendWaits;
+            inner.wait(fd, mask);
+        }
+    }
+
+    runVibeTest({
+        int sendWaits;
+        auto conn = Connection(testParams(), ws: CountingWS(&sendWaits));
+        conn.setNonBlocking(true);
+
+        // The default buffer can hold the whole query, and its size depends on
+        // the machine. A few KB fill on any of them.
+        int sndbuf = 4096;
+        assert(setsockopt(conn.socketFd(), SOL_SOCKET, SO_SNDBUF,
+                &sndbuf, sndbuf.sizeof) == 0);
+
+        immutable payload = "x".replicate(1 << 20);
+        auto r = conn.execParams(`SELECT length($1)`, payload);
+
+        assert(r[0][0].get!int == payload.length);
+        assert(sendWaits > 0,
+            "the send buffer never filled, so the write wait did not run");
+    });
+}
+
+
+/// A non-blocking Unix socket pair whose first socket has a full send buffer.
+int[2] fullSocketPair() {
+    import core.sys.posix.fcntl: fcntl, F_SETFL, O_NONBLOCK;
+    import core.sys.posix.sys.socket: socketpair, AF_UNIX, SOCK_STREAM;
+    import core.sys.posix.unistd: write;
+
+    int[2] sv;
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    foreach (fd; sv)
+        assert(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+    ubyte[4096] buf;
+    while (write(sv[0], buf.ptr, buf.length) > 0) {}
+    return sv;
+}
+
+void drain(int fd) nothrow {
+    import core.sys.posix.unistd: read;
+    ubyte[4096] buf;
+    while (read(fd, buf.ptr, buf.length) > 0) {}
+}
+
+
+/// A write wait that outlasts its first spin must still let other fibers run:
+/// here the only one that can free the socket starts reading after 20 ms.
+unittest {
+    import core.sync.event: Event;
+    import core.sys.posix.unistd: close, write;
+    import core.thread: Thread;
+
+    runVibeTest({
+        auto sv = fullSocketPair();
+        scope (exit) { close(sv[0]); close(sv[1]); }
+
+        bool drained;
+        auto reader = runTask(() nothrow {
+            try sleep(20.msecs); catch (Exception) {}
+            drain(sv[1]);
+            drained = true;
+        });
+
+        // A wait that blocks the thread never lets the reader run. This thread
+        // then makes the socket readable, so the test fails instead of hanging.
+        Event waited;
+        waited.initialize(true, false);
+        auto rescue = new Thread({
+            if (!waited.wait(5.seconds)) write(sv[1], "x".ptr, 1);
+        }).start();
+
+        VibeWaitStrategy().wait(sv[0], WaitMask.readWrite);
+        immutable drainedInTime = drained;
+        waited.setIfInitialized();
+        rescue.join();
+        reader.join();
+
+        assert(drainedInTime, "the wait blocked the thread: the reader fiber never ran");
+    });
+}
+
+
+/// The timed wait for writability: on a full send buffer it times out no
+/// earlier than asked, and it reports ready once the peer has read.
+unittest {
+    import core.sys.posix.unistd: close;
+
+    runVibeTest({
+        auto sv = fullSocketPair();
+        scope (exit) { close(sv[0]); close(sv[1]); }
+
+        VibeWaitStrategy ws;
+        immutable start = MonoTime.currTime;
+        assert(!ws.wait(sv[0], WaitMask.write, 30.msecs));
+        assert(MonoTime.currTime - start >= 30.msecs);
+
+        drain(sv[1]);
+        assert(ws.wait(sv[0], WaitMask.write, 5.seconds));
+    });
+}
+
+
 /// Every wait dups the libpq fd and hands it to eventcore, which must close
 /// it. A leak here grows /proc/self/fd by one per wait cycle, so a long-lived
 /// vibe.d process eventually runs out of descriptors.
@@ -196,6 +314,37 @@ unittest {
         assert(after <= before + 5,
             text("fd leak: ", before, " fds before, ", after, " after 200 wait cycles"));
     }, 60.seconds);
+}
+
+
+/// A read wait that cannot duplicate libpq's fd, because the process is out
+/// of descriptors, throws ConnectionError.
+unittest {
+    import core.sys.posix.sys.resource: getrlimit, setrlimit, rlimit, RLIMIT_NOFILE;
+    import core.sys.posix.unistd: close, dup;
+
+    runVibeTest({
+        auto conn = vibeConnect();
+
+        // dup takes the lowest free number, so a soft limit equal to it makes
+        // the next dup fail. The limit is process-wide: no other thread may
+        // open descriptors while it is lowered.
+        immutable lowestFree = dup(conn.socketFd());
+        assert(lowestFree >= 0);
+        close(lowestFree);
+
+        rlimit saved;
+        assert(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+        rlimit lowered = saved;
+        lowered.rlim_cur = lowestFree;
+        assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
+        scope (exit) setrlimit(RLIMIT_NOFILE, &saved);
+
+        bool thrown;
+        try conn.exec("SELECT pg_sleep(0.01)");
+        catch (ConnectionError) thrown = true;
+        assert(thrown, "the wait did not report the failed dup()");
+    });
 }
 
 

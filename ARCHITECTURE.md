@@ -335,7 +335,10 @@ entry point and are validated at compile time.
 `peque:vibe` provides a wait strategy that yields the current vibe.d fiber while
 libpq waits on its socket. It also provides `VibeConnectionPool`, a fiber-aware
 connection pool, and `makeVibePool`, which builds one whose connections use the
-vibe wait strategy in non-blocking mode.
+vibe wait strategy in non-blocking mode. vibe-core can wait only for a socket to
+become readable, so a wait for writability, which happens when a query does not
+fit the socket's send buffer, polls the socket and lets other fibers run between
+checks.
 
 A pool borrow remains scoped. It must not be used after the callback or transaction
 scope that owns it. Long-running blocking work should not be placed in a fiber
