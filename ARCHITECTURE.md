@@ -91,7 +91,10 @@ back according to its outcome. It rejects nested transactions and exposes
 savepoints for partial rollback.
 
 Savepoints are scoped and nestable. A savepoint helper may only be used while
-its transaction remains alive.
+its transaction remains alive. `Transaction.transaction()` is a savepoint too,
+so code generic over the query context opens a unit of work with
+`transaction()` on either context; the optional `hasTransaction` trait tells
+whether a context offers it.
 
 When the connection is lost, failure cleanup sends nothing: the server has
 already ended the transaction, and a cleanup statement would fail and replace

@@ -487,3 +487,68 @@ unittest {
     assert(rows.ntuples == 1);
     assert(rows.getValue!string(0, 0) == "kept");
 }
+
+
+// ---------------------------------------------------------------------------
+// transaction() on either context
+// ---------------------------------------------------------------------------
+
+/** Connection and Transaction both open a unit of work; a context that only
+  * forwards queries does not, and the trait must tell them apart. **/
+unittest {
+    import peque.converter: PGValue;
+    import peque.query_context: isQueryContext, hasTransaction;
+
+    static struct QueryOnly {
+        Result exec(string);
+        Result execParams(string);
+        Result execParams(string, in PGValue[]);
+    }
+
+    static assert(hasTransaction!Connection);
+    static assert(hasTransaction!Transaction);
+    static assert(isQueryContext!QueryOnly && !hasTransaction!QueryOnly);
+}
+
+/** Code generic over the context opens its unit of work with transaction().
+  * Inside a caller's transaction the unit must nest: a failing one undoes only
+  * its own statements, an OnSuccess.rollback one undoes them on success, and
+  * neither ends the caller's transaction, whose own failure must still undo
+  * everything it ran. **/
+unittest {
+    import peque.query_context: isQueryContext, hasTransaction;
+
+    static void addRow(Ctx)(ref Ctx ctx, string v, bool fail = false)
+    if (isQueryContext!Ctx && hasTransaction!Ctx) {
+        ctx.transaction((ref tx) {
+            tx.execParams(`INSERT INTO peque_unit_t VALUES ($1)`, v);
+            if (fail) throw new Exception("the unit fails");
+        });
+    }
+
+    static string[] rows(Ctx)(ref Ctx ctx) {
+        return ctx.exec(`SELECT ARRAY(SELECT v FROM peque_unit_t ORDER BY v)`)
+            [0][0].get!(string[]);
+    }
+
+    auto c = makeConn();
+    c.exec(`DROP TABLE IF EXISTS peque_unit_t`);
+    c.exec(`CREATE TABLE peque_unit_t (v text)`);
+    scope(exit) c.exec(`DROP TABLE IF EXISTS peque_unit_t`);
+
+    addRow(c, "alone");
+
+    auto e = collectException(c.transaction((ref Transaction tx) {
+        tx.exec(`INSERT INTO peque_unit_t VALUES ('outer')`);
+        addRow(tx, "nested");
+        assertThrown(addRow(tx, "nested-failed", true));
+        tx.transaction!(OnSuccess.rollback)((ref Transaction sp) {
+            sp.exec(`INSERT INTO peque_unit_t VALUES ('dry-run')`);
+        });
+        assert(rows(tx) == ["alone", "nested", "outer"]);
+        throw new Exception("the caller fails");
+    }));
+
+    assert(e !is null && e.msg == "the caller fails", e is null ? "" : e.msg);
+    assert(rows(c) == ["alone"], "a nested unit ended the caller's transaction");
+}

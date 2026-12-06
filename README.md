@@ -366,6 +366,34 @@ c.transaction((ref tx) {
 });
 ```
 
+### Units of work in generic code
+
+`Transaction` also has `transaction()`, which creates a savepoint. A function
+generic over the query context can then make its work atomic whatever it is
+given: on a `Connection` it runs its own transaction, inside a caller's
+transaction it nests as a savepoint, and a failure undoes only its own
+statements.
+
+```d
+void transfer(Ctx)(ref Ctx ctx, string from, string to, int qty)
+if (isQueryContext!Ctx && hasTransaction!Ctx) {
+    ctx.transaction((ref tx) {
+        tx.execParams("UPDATE items SET qty = qty - $2 WHERE name = $1", from, qty);
+        tx.execParams("UPDATE items SET qty = qty + $2 WHERE name = $1", to, qty);
+    });
+}
+
+transfer(c, "apple", "cherry", 2);       // its own transaction
+
+c.transaction((ref tx) {
+    transfer(tx, "apple", "cherry", 2);  // a savepoint in this transaction
+});
+```
+
+`hasTransaction` is optional: a wrapper that only forwards queries still
+satisfies `isQueryContext`. The `Transaction` version takes no isolation level,
+because a savepoint runs at the level of the transaction around it.
+
 ### Isolation levels
 
 ```d

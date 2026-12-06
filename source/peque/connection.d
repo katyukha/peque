@@ -911,7 +911,8 @@ struct Connection {
       *
       * PostgreSQL ignores a nested BEGIN, so the inner COMMIT would commit the
       * OUTER transaction and the outer rollback would find nothing to undo —
-      * silent data loss. savepoint() is the supported way to nest.
+      * silent data loss. The Transaction handle nests, through transaction()
+      * or savepoint().
       **/
     private void _rejectNestedTransaction() {
         immutable st = transactionStatus();
@@ -921,8 +922,8 @@ struct Connection {
             throw new QueryClientError(
                 "transaction() called while a transaction is already open. A " ~
                 "nested BEGIN is ignored by PostgreSQL, so the inner COMMIT " ~
-                "would commit the outer transaction. Use the Transaction " ~
-                "handle's savepoint() to nest.");
+                "would commit the outer transaction. To nest, call " ~
+                "transaction() or savepoint() on the Transaction handle.");
 
         if (st == PQTRANS_INERROR)
             throw new QueryClientError(
@@ -1042,6 +1043,22 @@ struct Transaction {
                 _conn.exec("RELEASE SAVEPOINT " ~ name);
             }
         return fun(this);
+    }
+
+    /** Execute fun as a unit of work nested in this transaction: a savepoint,
+      * exactly as savepoint!onSuccess(fun).
+      *
+      * The counterpart of Connection.transaction(), so code generic over the
+      * query context opens a unit of work the same way on either (see
+      * hasTransaction): it begins a transaction on a Connection and nests
+      * inside one.
+      *
+      * There is no isolation parameter: a savepoint runs at the isolation level
+      * of the enclosing transaction, which is fixed when that one begins.
+      **/
+    auto transaction(OnSuccess onSuccess = OnSuccess.commit, T)(
+            scope T delegate(ref Transaction) fun) {
+        return savepoint!onSuccess(fun);
     }
 
     // Package-only — called exclusively by Connection.transaction() scope guards.

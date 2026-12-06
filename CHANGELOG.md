@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`Transaction.transaction()`**: code generic over the query context opens a
+  unit of work the same way on a `Connection` (a transaction) and on a
+  `Transaction` (a savepoint). `hasTransaction!Ctx` tells whether a context
+  offers it.
+
 ### Fixed
 
 - **`Migrator.status()` failed for a role without CREATE on the schema**
