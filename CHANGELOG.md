@@ -13,6 +13,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `Transaction` (a savepoint). `hasTransaction!Ctx` tells whether a context
   offers it.
 
+### Changed
+
+- **`Links.set` applies whole or not at all, in a transaction or not**
+  (`peque:orm`). It ran two statements, so outside a transaction a failure
+  between them could leave links removed but the new ones missing. It is now
+  one statement.
+
 ### Fixed
 
 - **`Migrator.status()` failed for a role without CREATE on the schema**

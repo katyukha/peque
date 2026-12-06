@@ -1072,10 +1072,10 @@ The rules:
 
 `add`, `remove` and `clear` are one statement each, idempotent, and safe under
 concurrency: two callers racing on one parent end with every link both asked
-for, none twice. `set` is two statements — unlink what `ids` lacks, then link what it
-adds — so it is atomic only inside a transaction, and two concurrent `set`s on
-one parent can leave a mix of both lists (never a duplicate or a dangling
-link). A caller who needs more runs it under `IsolationLevel.serializable` and
+for, none twice. `set` is one statement too — it unlinks what `ids` lacks and
+links what it adds — so it applies whole or not at all, in a transaction or
+not. Two concurrent `set`s on one parent can still leave a mix of both lists
+(never a duplicate or a dangling link). A caller who needs more runs it under `IsolationLevel.serializable` and
 retries on `isRetriable()`.
 
 #### The junction table

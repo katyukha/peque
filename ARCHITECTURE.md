@@ -255,8 +255,8 @@ Many-to-many writes are built through `Links` and apply to the selected parent.
 `add` and `remove` take target IDs or a subquery; `set` takes target IDs only. By default, operations may
 target any valid target ID. Callers that need authorization or visibility
 bounds must apply `.within(subquery)`; it then limits add, remove, clear and set
-operations to the selected target universe. Atomicity of multi-statement
-operations is guaranteed only within a transaction.
+operations to the selected target universe. Each operation, `set` included, is
+one statement, so it applies whole or not at all on any query context.
 
 Field and relation-path references are checked as early as their form allows:
 

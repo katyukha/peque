@@ -14,12 +14,11 @@
   * ---
   *
   * `add` and `remove` are idempotent and commutative, so two callers racing on
-  * one parent converge to the union of their intentions. `set` is two
-  * statements — remove everything outside `ids`, then add `ids` — and is
-  * atomic only inside a Transaction; two concurrent `set`s on one parent can
-  * leave a mix of both lists (no duplicates, no dangling links). A caller who
-  * needs more runs it under IsolationLevel.serializable and retries on
-  * isRetriable().
+  * one parent converge to the union of their intentions. `set` is one
+  * statement, so it applies whole or not at all on any context, but two
+  * concurrent `set`s on one parent can still leave a mix of both lists (no
+  * duplicates, no dangling links). A caller who needs more runs it under
+  * IsolationLevel.serializable and retries on isRetriable().
   **/
 module peque.orm.relation;
 
@@ -157,55 +156,62 @@ if (isQueryContext!Ctx) {
     long add(const(TargetKey)[] ids) {
         if (ids.length == 0) return 0;
         PGValue[] params;
-        auto cond = _anyOf("t." ~ _tpk, ids, params);
-        return _insert(cond, params, false).cmdTuples();
+        auto cond = "t." ~ _tpk ~ " = ANY(" ~ _param(ids, params) ~ ")";
+        return _insert(cond, params).cmdTuples();
     }
 
     /// Link every target `ids` selects, without the keys leaving the server.
     long add(SubQuery!TargetKey ids) {
         PGValue[] params;
         auto cond = _inSub("t." ~ _tpk, ids, params);
-        return _insert(cond, params, false).cmdTuples();
+        return _insert(cond, params).cmdTuples();
     }
 
     /// Unlink `ids`. Returns how many rows were deleted.
     long remove(const(TargetKey)[] ids) {
         if (ids.length == 0) return 0;
         PGValue[] params;
-        auto cond = _anyOf(_tk, ids, params);
-        return _delete(cond, params, false).cmdTuples();
+        auto cond = _tk ~ " = ANY(" ~ _param(ids, params) ~ ")";
+        return _delete(cond, params).cmdTuples();
     }
 
     /// Unlink every target `ids` selects.
     long remove(SubQuery!TargetKey ids) {
         PGValue[] params;
         auto cond = _inSub(_tk, ids, params);
-        return _delete(cond, params, false).cmdTuples();
+        return _delete(cond, params).cmdTuples();
     }
 
     /// Unlink everything (inside `within`, when bounded). Returns the row count.
     long clear() {
         PGValue[] params;
-        return _delete("", params, false).cmdTuples();
+        return _delete("", params).cmdTuples();
     }
 
     /** Make the links exactly `ids` (inside `within`, when bounded).
       *
-      * Two statements: unlink what `ids` lacks, then link what it adds. Each
-      * uses RETURNING, so the result reports only rows really changed —
-      * nothing for a key that was already linked, or already absent.
+      * One statement, so it applies whole or not at all on any context: a
+      * WITH unlinks what `ids` lacks and links what it adds. Its two parts
+      * cannot see each other's changes, and need not: they touch disjoint
+      * keys. RETURNING reports only rows really changed — nothing for a key
+      * that was already linked, or already absent.
       **/
     RelationChange!TargetKey set(const(TargetKey)[] ids) {
+        PGValue[] params;
+        immutable list = _param(ids, params);
+        auto unlink = _deleteSQL("NOT (" ~ _tk ~ " = ANY(" ~ list ~ "))", params);
+        auto link   = _insertSQL("t." ~ _tpk ~ " = ANY(" ~ list ~ ")", params);
+        auto r = _run(
+            "WITH removed AS (" ~ unlink ~ " RETURNING " ~ _tk ~ ")," ~
+            " added AS (" ~ link ~ " RETURNING " ~ _tk ~ ")" ~
+            " SELECT true, " ~ _tk ~ " FROM added" ~
+            " UNION ALL SELECT false, " ~ _tk ~ " FROM removed", params);
+
         RelationChange!TargetKey change;
-
-        PGValue[] delParams;
-        auto keep = _anyOf(_tk, ids, delParams);
-        change.removed = _keys(_delete("NOT (" ~ keep ~ ")", delParams, true));
-
-        if (ids.length) {
-            PGValue[] insParams;
-            auto cond = _anyOf("t." ~ _tpk, ids, insParams);
-            change.added = _keys(_insert(cond, insParams, true));
+        foreach (i; 0 .. r.ntuples) {
+            auto row = r.getRow(i);
+            if (row[0].as!bool) change.added   ~= row[1].as!TargetKey;
+            else                change.removed ~= row[1].as!TargetKey;
         }
         return change;
     }
@@ -216,9 +222,9 @@ if (isQueryContext!Ctx) {
     // parameters and numbers its placeholders from the current count, so the
     // pieces compose in any order.
 
-    private static string _anyOf(string col, const(TargetKey)[] ids, ref PGValue[] params) {
+    private static string _param(const(TargetKey)[] ids, ref PGValue[] params) {
         params ~= convertToPG(ids);
-        return col ~ " = ANY($" ~ (params.length + 1).to!string ~ ")";
+        return "$" ~ (params.length + 1).to!string;
     }
 
     private static string _inSub(string col, SubQuery!TargetKey sub, ref PGValue[] params) {
@@ -232,42 +238,41 @@ if (isQueryContext!Ctx) {
         return " AND " ~ _inSub(col, _within.get, params);
     }
 
-    private PGValue[] _withParent(PGValue[] params) {
-        return convertToPG(_parent) ~ params;
+    private Result _run(string sql, PGValue[] params) {
+        return _ctx.execParams(sql, convertToPG(_parent) ~ params);
+    }
+
+    private Result _insert(string cond, PGValue[] params) {
+        auto sql = _insertSQL(cond, params);
+        return _run(sql, params);
+    }
+
+    private Result _delete(string cond, PGValue[] params) {
+        auto sql = _deleteSQL(cond, params);
+        return _run(sql, params);
     }
 
     // INSERT … SELECT from both model tables: an unknown target or parent
     // selects nothing instead of failing a foreign key. NOT EXISTS keeps the
     // affected rows an honest diff even on a junction with no unique
     // constraint; ON CONFLICT covers a concurrent insert of the same pair when
-    // there is one. Keys come back only when asked for.
-    private Result _insert(string cond, PGValue[] params, bool returning) {
+    // there is one.
+    private string _insertSQL(string cond, ref PGValue[] params) {
         auto within = _withinPred("t." ~ _tpk, params);
-        string sql =
+        return
             "INSERT INTO " ~ _jt ~ " (" ~ _sk ~ ", " ~ _tk ~ ")" ~
             " SELECT p." ~ _ppk ~ ", t." ~ _tpk ~
             " FROM " ~ _tt ~ " t, " ~ _pt ~ " p" ~
             " WHERE p." ~ _ppk ~ " = $1 AND " ~ cond ~ within ~
             " AND NOT EXISTS (SELECT 1 FROM " ~ _jt ~ " x" ~
             " WHERE x." ~ _sk ~ " = $1 AND x." ~ _tk ~ " = t." ~ _tpk ~ ")" ~
-            " ON CONFLICT DO NOTHING" ~ (returning ? " RETURNING " ~ _tk : "");
-        return _ctx.execParams(sql, _withParent(params));
+            " ON CONFLICT DO NOTHING";
     }
 
-    private Result _delete(string cond, PGValue[] params, bool returning) {
+    private string _deleteSQL(string cond, ref PGValue[] params) {
         auto within = _withinPred(_tk, params);
-        string sql =
+        return
             "DELETE FROM " ~ _jt ~ " WHERE " ~ _sk ~ " = $1" ~
-            (cond.length ? " AND " ~ cond : "") ~ within ~
-            (returning ? " RETURNING " ~ _tk : "");
-        return _ctx.execParams(sql, _withParent(params));
-    }
-
-    private static TargetKey[] _keys(Result r) {
-        TargetKey[] keys;
-        keys.reserve(r.ntuples);
-        foreach (i; 0 .. r.ntuples)
-            keys ~= r.getRow(i)[0].as!TargetKey;
-        return keys;
+            (cond.length ? " AND " ~ cond : "") ~ within;
     }
 }
