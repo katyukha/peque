@@ -50,9 +50,11 @@ private import peque.exception: ConversionError;
 
     /** Build a text PGValue, appending the NUL terminator the constructor
       * requires. Use it from a `toPGValue` hook, with `PGType.GUESS` unless
-      * the oid is known.
+      * the oid is known. A NUL inside the text throws `ConversionError`:
+      * libpq would cut the value there.
       **/
     static PGValue fromText(PGType type, scope const(char)[] text) @safe pure {
+        _enforceNoNul(text, "text", type.pgTypeName);
         return PGValue(type, PGFormat.TEXT, text ~ '\0');
     }
 
@@ -76,42 +78,34 @@ private import peque.exception: ConversionError;
 }
 
 
-// bytea's text form: its binary form, the bytes, in hex.
-private char[] _byteaHex(scope const(char)[] bytes) @safe pure nothrow {
-    static immutable digits = "0123456789abcdef";
-    auto r = new char[2 + 2 * bytes.length];
-    r[0 .. 2] = `\x`;
-    foreach (i, c; bytes) {
-        r[2 + 2 * i]     = digits[(cast(ubyte) c) >> 4];
-        r[2 + 2 * i + 1] = digits[(cast(ubyte) c) & 0xf];
-    }
-    return r;
+// libpq takes text-format params as C strings, so an embedded NUL would
+// silently truncate the value. A runtime check, not a contract/assert: the
+// guard has to survive -release builds.
+//
+// std.string.indexOf, not countUntil: it scans code units without decoding,
+// so it is cheaper on this hot path (every string parameter passes through
+// here), reports an index consistent with text.length, and keeps the NUL
+// check independent of whether the string is valid UTF.
+//
+// The value itself is never attached to the error — only where the NUL is.
+// Parameters are caller data, so echoing one would put passwords and other
+// secrets into an exception that usually reaches a log.
+private void _enforceNoNul(S)(scope const S text, string sourceType, string targetType)
+@safe pure {
+    import std.string: indexOf;
+    immutable nulAt = text.indexOf('\0');
+    if (nulAt >= 0)
+        throw new ConversionError(
+            format!("String value cannot contain null (\\0) characters " ~
+                    "(found at index %d of %d)")(nulAt, text.length),
+            sourceType, targetType);
 }
 
 /** Convert provided D value to PGValue
   **/
 PGValue convertToPG(T) (in T value)
 @safe pure if (isSomeString!T) {
-    import std.exception: enforce;
-    import std.string: indexOf;
-
-    // std.string.indexOf, not countUntil: it scans code units without decoding,
-    // so it is cheaper on this hot path (every string parameter passes through
-    // here), reports an index consistent with value.length, and keeps the NUL
-    // check independent of whether the string is valid UTF.
-    //
-    // libpq takes text-format params as C strings, so an embedded NUL would
-    // silently truncate the value. A runtime check, not a contract/assert: the
-    // guard has to survive -release builds.
-    //
-    // The value itself is never attached to the error — only where the NUL is.
-    // convertToPG runs on every string parameter, so echoing it would put
-    // passwords and other secrets into an exception that usually reaches a log.
-    immutable nulAt = value.indexOf('\0');
-    enforce(nulAt < 0, new ConversionError(
-        format!("String value cannot contain null (\\0) characters " ~
-                "(found at index %d of %d)")(nulAt, value.length),
-        T.stringof, "text"));
+    _enforceNoNul(value, T.stringof, "text");
 
     // Transcoding validates UTF, so a wstring/dstring holding a lone surrogate
     // raises std.utf's UnicodeException. Translate it: everything peque throws
@@ -267,6 +261,56 @@ PGValue convertToPG(T)(in T value)
     );
 }
 
+// One element of an array literal: NULL, or the element's text form quoted.
+private char[] _quotedArrayElement(E)(in E v) {
+    alias U = Unqual!E;
+    static if (is(U == Nullable!N, N)) {
+        // Unquoted: a quoted NULL is the text "NULL".
+        if (v.isNull)
+            return "NULL".dup;
+        return _quotedArrayElement!N(v.get);
+    } else static if (_declaresWriterHook!U && !hasPGValueWriter!U) {
+        // Not through convertToPG, which sends a type's binary form if it has one.
+        _assertWriterHooks!U();
+        static assert(hasPGTextWriter!U,
+            U.stringof ~ " has no text form, so it cannot be an element of an " ~
+            "array parameter, which is sent as text. Declare\n" ~
+            "    const(char)[] toPGText() const");
+        auto text = v.toPGText();
+        _enforceNoNul(text, U.stringof, "array element");
+        return _quoted(text);
+    } else {
+        auto ev = convertToPG(v);
+        if (ev.isNull)
+            return "NULL".dup;
+        // The literal is text, and a binary element has no terminator to drop.
+        if (ev.format != PGFormat.TEXT)
+            throw new ConversionError(
+                "An array parameter is sent as text, so its elements must " ~
+                "be text, but " ~ U.stringof ~ " converts to binary.",
+                U.stringof, "array element");
+        return _quoted(ev.value[0 .. $-1]);
+    }
+}
+
+// An array element's text in quotes, with quotes and backslashes escaped.
+private char[] _quoted(scope const(char)[] text) @safe pure nothrow {
+    char[] r = ['"'];
+    r.reserve(text.length * 2 + 2);
+    size_t start = 0;
+    foreach (pos, c; text) {
+        if (c == '"' || c == '\\') {
+            r ~= text[start .. pos];
+            r ~= '\\';
+            r ~= c;
+            start = pos + 1;
+        }
+    }
+    r ~= text[start .. $];
+    r ~= '"';
+    return r;
+}
+
 /// ditto
 PGValue convertToPG(T) (in T value)
 // Attributes inferred: safety depends on the element type, which may be a
@@ -293,45 +337,9 @@ if (isArray!T && !isSomeString!T) {
         // No quoting needed — numeric, boolean, date, or nested array types
         result ~= value.map!((v) => convertToPG(v).value[0 .. $-1]).join(",");
     } else {
-        // Case when array is array of strings. Special handling. here to escape resulting array correctly
-        result ~= value.map!((v) {
-            auto ev = convertToPG(v);
-            // Unquoted: a quoted NULL is the text "NULL".
-            if (ev.isNull)
-                return "NULL".dup;
-            // The literal is text. A binary element has no terminator to drop,
-            // and only bytea's text form can be derived from its binary one.
-            if (ev.format != PGFormat.TEXT && ev.type != PGType.BYTEA)
-                throw new ConversionError(
-                    "An array parameter is sent as text, so its elements must " ~
-                    "be text or bytea, but " ~ TI.stringof ~ " converts to binary " ~
-                    ev.type.pgTypeName ~ ".",
-                    TI.stringof, PGArrayType.pgTypeName);
-            // Text drops its terminator; a binary bytea becomes its hex form.
-            auto rv = ev.format == PGFormat.TEXT ? ev.value[0 .. $-1]
-                                                 : _byteaHex(ev.value);
-
-            // Create buffer that will contain escaped value.;
-            char[] r = ['"'];
-            r.reserve(rv.length * 2);  // reserve double capacity for possible escaping.
-            int start = 0;
-            for(int pos=0; pos < rv.length; pos++) {
-                // We escape only quote and backslashes in array.
-                if (rv[pos] == '"' || rv[pos] == '\\') {
-                    r ~= rv[start .. pos ] ~ '\\' ~ rv[pos];
-                    start = pos + 1;
-                }
-            }
-            if (start < rv.length)
-                // Is we have some part of value not added to result,
-                // that we have to do it now.
-                r ~= rv[start .. $];
-
-            // Add final quote to result
-            r ~= '\"';
-
-            return r;
-        }).join(",");
+        // Quoted, with quotes and backslashes escaped: strings, and every
+        // other text the literal cannot take as is.
+        result ~= value.map!((v) => _quotedArrayElement!TI(v)).join(",");
     }
     result ~= "}";
     return PGValue(PGArrayType, PGFormat.TEXT, result ~ "\0");
@@ -372,21 +380,25 @@ unittest {
     auto e = PGValue.fromText(PGType.GUESS, "");
     assert(e.value == "\0");
     assert(e.length == 1);
+
+    // A NUL inside the text would cut the value short in libpq.
+    import std.exception: assertThrown;
+    PGValue.fromText(PGType.TEXT, "a\0b").assertThrown!ConversionError;
 }
 
 
-/** True when T writes itself to a PostgreSQL parameter:
+/** True when T writes itself to a parameter with full control:
   *
   *     PGValue toPGValue() const;
   *
-  * Build the result with `PGValue.fromText`, using `PGType.GUESS` for an
-  * extension type: its oid is assigned at CREATE EXTENSION time, so it is not
-  * a compile-time constant.
+  * Most types need less: see hasPGTextWriter and hasPGBinaryWriter, which
+  * cannot be combined with toPGValue. It is for what they cannot express, such
+  * as an oid known only at runtime.
   *
-  * A binary parameter is `PGValue(type, PGFormat.BINARY, bytes)`, without a
-  * terminator. The server decodes the bytes with the binary input of `type`,
-  * or of the type it infers for `PGType.GUESS`, so they must be that type's
-  * binary representation.
+  * Build a text result with `PGValue.fromText`. A binary parameter is
+  * `PGValue(type, PGFormat.BINARY, bytes)`, without a terminator. The server
+  * decodes the bytes with the binary input of `type`, or of the type it infers
+  * for `PGType.GUESS`, so they must be that type's binary representation.
   *
   * Built-in struct types are excluded, as for hasPGTextReader.
   **/
@@ -398,26 +410,117 @@ template hasPGValueWriter(T) {
         __traits(compiles, { PGValue v = (const U).init.toPGValue(); });
 }
 
-/// A type that declares toPGValue with the wrong signature; see the reader
-/// counterpart in pg_to_d.d.
-PGValue convertToPG(T)(in T value)
-if (is(Unqual!T == struct) && !_isBuiltinPGStruct!(Unqual!T) &&
-    __traits(hasMember, Unqual!T, "toPGValue") && !hasPGValueWriter!T)
-{
-    static assert(false,
-        T.stringof ~ " declares toPGValue, but not with the signature peque " ~
-        "calls. It must be callable on a const value and return a PGValue:\n" ~
-        "    PGValue toPGValue() const\n" ~
-        "Build the result with PGValue.fromText(type, text), which appends the " ~
-        "NUL terminator a text PGValue requires. Use PGType.GUESS unless you know the " ~
-        "oid.");
+/** True when T has a text form to send:
+  *
+  *     const(char)[] toPGText() const;   // string or char[] will do
+  *
+  * peque adds the terminator libpq needs, and refuses a NUL inside the text,
+  * where libpq would cut the value. An element of an array parameter is always
+  * written with it, because the array is sent as text.
+  **/
+template hasPGTextWriter(T) {
+    private alias U = Unqual!T;
+    enum hasPGTextWriter =
+        is(U == struct) && !_isBuiltinPGStruct!U &&
+        __traits(compiles, { const(char)[] t = (const U).init.toPGText(); });
 }
 
-/// Write a custom type through its own toPGValue.
+/** True when T has a binary form to send:
+  *
+  *     const(ubyte)[] toPGBinary() const;   // immutable(ubyte)[] will do
+  *
+  * The bytes must be the binary representation of T's PostgreSQL type (see
+  * hasPGOid). A parameter of such a type is sent in binary; an array of them
+  * still needs toPGText. Bytes returned immutable are sent as they are; others
+  * are copied, since they may point into the value, which peque holds only
+  * while converting it.
+  **/
+template hasPGBinaryWriter(T) {
+    private alias U = Unqual!T;
+    enum hasPGBinaryWriter =
+        is(U == struct) && !_isBuiltinPGStruct!U &&
+        __traits(compiles, { const(ubyte)[] b = (const U).init.toPGBinary(); });
+}
+
+/** True when T names its PostgreSQL type at compile time:
+  *
+  *     enum pgOid = PGType.JSONB;
+  *
+  * It is the oid of the values toPGText and toPGBinary produce, and of a NULL
+  * `Nullable!T` and an empty `T[]`; peque:orm makes it the column type of a T
+  * field. Without it, values go out as `PGType.GUESS` and the server infers the
+  * type from the query, which an extension type needs: its oid is assigned at
+  * CREATE EXTENSION time.
+  **/
+template hasPGOid(T) {
+    private alias U = Unqual!T;
+    enum hasPGOid =
+        is(U == struct) && !_isBuiltinPGStruct!U &&
+        __traits(compiles, { enum PGType oid = U.pgOid; });
+}
+
+// Declares a writer hook, well-formed or not: convertToPG writes such a struct,
+// or says what is wrong with it.
+private enum _declaresWriterHook(U) =
+    is(U == struct) && !_isBuiltinPGStruct!U &&
+    (__traits(hasMember, U, "toPGValue")  || __traits(hasMember, U, "toPGText") ||
+     __traits(hasMember, U, "toPGBinary") || __traits(hasMember, U, "pgOid"));
+
+// Name the expected signature, instead of "none of the overloads are callable";
+// see the reader counterpart in pg_to_d.d.
+private void _assertWriterHooks(U)() {
+    enum typed = __traits(hasMember, U, "toPGText") || __traits(hasMember, U, "toPGBinary");
+    static if (__traits(hasMember, U, "toPGValue")) {
+        static assert(hasPGValueWriter!U,
+            U.stringof ~ " declares toPGValue, but not with the signature peque " ~
+            "calls. It must be callable on a const value and return a PGValue:\n" ~
+            "    PGValue toPGValue() const\n" ~
+            "Build the result with PGValue.fromText(type, text), which appends the " ~
+            "NUL terminator a text PGValue requires. Use PGType.GUESS unless you " ~
+            "know the oid.");
+        static assert(!typed,
+            U.stringof ~ " declares toPGValue and toPGText or toPGBinary: two " ~
+            "writers for one value. Keep the typed hooks, or toPGValue alone for " ~
+            "full control.");
+    }
+    static if (__traits(hasMember, U, "toPGText"))
+        static assert(hasPGTextWriter!U,
+            U.stringof ~ " declares toPGText, but not with the signature peque " ~
+            "calls. It must be callable on a const value and return text:\n" ~
+            "    const(char)[] toPGText() const   // string or char[] will do");
+    static if (__traits(hasMember, U, "toPGBinary"))
+        static assert(hasPGBinaryWriter!U,
+            U.stringof ~ " declares toPGBinary, but not with the signature peque " ~
+            "calls. It must be callable on a const value and return bytes:\n" ~
+            "    const(ubyte)[] toPGBinary() const   // immutable(ubyte)[] will do");
+    static if (__traits(hasMember, U, "pgOid"))
+        static assert(hasPGOid!U,
+            U.stringof ~ " declares pgOid, but not as a PGType known at compile " ~
+            "time:\n    enum pgOid = PGType.JSONB;");
+    static assert(hasPGValueWriter!U || hasPGTextWriter!U || hasPGBinaryWriter!U,
+        U.stringof ~ " declares pgOid but no writer: add toPGText, toPGBinary " ~
+        "or both.");
+}
+
+/// Write a custom type through its hooks.
 PGValue convertToPG(T)(in T value)
-if (hasPGValueWriter!T) {
+if (_declaresWriterHook!(Unqual!T)) {
     // Attributes inferred: asserting @safe would require it of every custom type.
-    return value.toPGValue();
+    alias U = Unqual!T;
+    _assertWriterHooks!U();
+    static if (hasPGValueWriter!U)
+        return value.toPGValue();
+    else static if (hasPGBinaryWriter!U) {
+        static if (is(typeof(value.toPGBinary()) : immutable(ubyte)[]))
+            const(ubyte)[] bytes = value.toPGBinary();
+        else
+            const(ubyte)[] bytes = value.toPGBinary().idup;
+        return PGValue(_declaredPGType!U(), PGFormat.BINARY, cast(const(char)[]) bytes);
+    } else {
+        auto text = value.toPGText();
+        _enforceNoNul(text, U.stringof, _declaredPGType!U().pgTypeName);
+        return PGValue(_declaredPGType!U(), PGFormat.TEXT, text ~ '\0');
+    }
 }
 
 /// Inference still deduces @safe through the array and Nullable overloads for
@@ -433,11 +536,14 @@ unittest {
 
 
 /** The oid to declare for T when there is no value to ask (a SQL NULL, an
-  * empty array). A custom type reports GUESS rather than having its toPGValue
-  * called on T.init, which need not be a valid value.
+  * empty array). A custom type reports its pgOid, or GUESS, rather than having
+  * a writer called on T.init, which need not be a valid value.
   **/
 package(peque) PGType _declaredPGType(T)() {
-    static if (hasPGValueWriter!T)
+    alias U = Unqual!T;
+    static if (hasPGOid!U)
+        return U.pgOid;
+    else static if (_declaresWriterHook!U)
         return PGType.GUESS;
     else
         return convertToPG!T(T.init).type;

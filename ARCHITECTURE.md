@@ -149,20 +149,24 @@ Peque converts PostgreSQL text values to D types and D values to PostgreSQL text
 values. Built-in conversions cover common scalar types, arrays, UUID, JSON,
 dates, times and nullable values.
 
-Custom types declare `toPGValue` and `fromPGText` hooks. Conversion hooks may
-carry PostgreSQL type metadata when type inference is insufficient.
+Custom types read through `fromPGText` and write through one of two protocols.
+The typed hooks are `toPGText` and `toPGBinary`, each optional, with the
+PostgreSQL type as a compile-time `pgOid`. Peque chooses the format: a scalar
+parameter goes binary when the type has `toPGBinary`, and an array element,
+which is part of a text literal, uses `toPGText`. An array of a type without
+`toPGText` does not compile. `pgOid` also types a NULL value and an empty
+array, and gives the ORM column type. The other protocol is `toPGValue`, which
+returns a whole `PGValue` and leaves the format to the type; an array of such a
+type is accepted only when the element comes back as text. A type declares one
+protocol, not both, and a misdeclared hook is a compile error.
 
-`Bytea` (`peque.bytea`) is built on these hooks rather than on `ubyte[]`, which
-converts as an array of `smallint`. It is sent as a binary parameter and read
-from bytea's hex text form. In an array parameter, which is a text literal, the
-array converter writes a binary bytea element in hex; it refuses a binary
-element of any other type, because only bytea's text form follows from its
-binary one.
+`Bytea` (`peque.bytea`) is an ordinary custom type on the typed hooks, rather
+than `ubyte[]`, which converts as an array of `smallint`. The converters know
+nothing about bytea.
 
-The text and binary conversion paths are separate. A custom `toPGValue` may send
-a parameter in binary format: `PGValue` holds a text value with a NUL
-terminator and a binary value as exactly its bytes. Results are always decoded
-from text, since libpq takes one result format for the whole query and binary
+`PGValue` holds a text value with a NUL terminator and a binary value as exactly
+its bytes; text containing a NUL is refused. Results are always decoded from
+text, since libpq takes one result format for the whole query and binary
 result decoding is not implemented.
 
 ### Temporal types

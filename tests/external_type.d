@@ -12,7 +12,8 @@ private import std.conv: to;
 private import std.algorithm.searching: canFind;
 
 private import peque;
-private import peque.converter: PGValue, hasPGTextReader, hasPGValueWriter, convertTextTypeToD, convertToPG;
+private import peque.converter: PGValue, hasPGTextReader, hasPGValueWriter, convertTextTypeToD, convertToPG,
+                               hasPGTextWriter, hasPGBinaryWriter, hasPGOid;
 private import peque.pg_type: PGType;
 private import peque.pg_format: PGFormat;
 
@@ -170,6 +171,76 @@ unittest {
 
 
 // ---------------------------------------------------------------------------
+// Typed writer hooks: toPGText, toPGBinary, pgOid
+// ---------------------------------------------------------------------------
+
+/// A JSON document stored as jsonb, written through the typed hooks.
+struct Doc {
+    string json;
+    enum pgOid = PGType.JSONB;
+    string toPGText() const { return json; }
+    static Doc fromPGText(string text, PGType oid) { return Doc(text); }
+}
+
+unittest {
+    static assert(hasPGTextWriter!Doc && !hasPGBinaryWriter!Doc && hasPGOid!Doc);
+    static assert(hasPGTextWriter!Bytea && hasPGBinaryWriter!Bytea && hasPGOid!Bytea);
+    static assert(!hasPGOid!Money, "pgOid is optional");
+
+    // Near misses do not qualify, so convertToPG names the expected signature.
+    static struct NonConstText { string toPGText() { return ""; } }
+    static struct IntText      { int toPGText() const { return 0; } }
+    static struct TextBinary   { string toPGBinary() const { return ""; } }
+    static assert(!hasPGTextWriter!NonConstText && !hasPGTextWriter!IntText);
+    static assert(!hasPGBinaryWriter!TextBinary);
+
+    // A misdeclared pgOid, or a second writer, is an error rather than ignored.
+    static struct RuntimeOid {
+        PGType pgOid() const { return PGType.TEXT; }
+        string toPGText() const { return ""; }
+    }
+    static struct TwoWriters {
+        PGValue toPGValue() const { return PGValue.fromText(PGType.GUESS, "a"); }
+        string toPGText() const { return "b"; }
+    }
+    static assert(!hasPGOid!RuntimeOid);
+    static assert(!__traits(compiles, convertToPG(RuntimeOid())));
+    static assert(!__traits(compiles, convertToPG(TwoWriters())));
+
+    // An array parameter is text: a type with only a binary form is refused at
+    // compile time, not when the array is sent.
+    static struct BinaryOnly { immutable(ubyte)[] toPGBinary() const { return null; } }
+    static assert(__traits(compiles, convertToPG(BinaryOnly())));
+    static assert(!__traits(compiles, convertToPG([BinaryOnly()])));
+}
+
+/// Typed by pgOid, also when NULL and in an array, where the text is quoted;
+/// a NUL inside the text is refused.
+unittest {
+    import std.exception: assertThrown;
+    enum json = `{"q": "a\"b\\c"}`;
+    auto c = makeConn();
+
+    auto res = c.execParams("SELECT pg_typeof($1)::text, $1->>'q'", Doc(json)).ensureQueryOk;
+    assert(res[0][0].get!string == "jsonb");
+    assert(res[0][1].get!string == `a"b\c`);
+
+    assert(c.execParams("SELECT pg_typeof($1)::text", Nullable!Doc.init)
+            .ensureQueryOk[0][0].get!string == "jsonb",
+        "a NULL Nullable!Doc must be typed by pgOid");
+
+    res = c.execParams("SELECT pg_typeof($1)::text, ($1)[1]->>'q', ($1)[2] IS NULL",
+                       [Nullable!Doc(Doc(json)), Nullable!Doc.init]).ensureQueryOk;
+    assert(res[0][0].get!string == "jsonb[]");
+    assert(res[0][1].get!string == `a"b\c`);
+    assert(res[0][2].get!bool);
+
+    convertToPG(Doc("a\0b")).assertThrown!ConversionError;
+    convertToPG([Doc("a\0b")]).assertThrown!ConversionError;
+}
+
+
+// ---------------------------------------------------------------------------
 // Nullable!T — and the NULL path must not construct T.init
 // ---------------------------------------------------------------------------
 
@@ -309,4 +380,12 @@ unittest {
     // Same on the write side.
     static assert(!__traits(compiles, () @safe { cast(void) convertToPG(SysReader(1)); }));
     static assert(__traits(compiles,  () @safe { cast(void) convertToPG(SafeReader(1)); }));
+
+    // And through the typed hooks, an array element included.
+    static struct SafeText { string toPGText() const @safe { return ""; } }
+    static struct SysText  { string toPGText() const { int* p; auto q = p + 1; return ""; } }
+    static assert(__traits(compiles,  () @safe { cast(void) convertToPG(SafeText()); }));
+    static assert(!__traits(compiles, () @safe { cast(void) convertToPG(SysText()); }));
+    static assert(!__traits(compiles, () @safe { cast(void) convertToPG([SysText()]); }),
+        "an array must not launder a @system text writer into @safe");
 }

@@ -59,23 +59,25 @@ these subpackages with the scrutiny you would give any young dependency.
 ### Custom types
 
 A type peque does not know, such as an extension type like PostGIS `geometry`
-or an application's own value type, plugs in by declaring two methods:
+or an application's own value type, plugs in by declaring how it is written
+and read:
 
 ```d
-import std.conv        : to;
-import peque.converter : PGValue;
-import peque.pg_type   : PGType;
+import std.conv      : to;
+import peque.pg_type : PGType;
 
 struct Money {
     private long cents;
     this(long c) { cents = c; }
 
-    static Money fromPGText(scope const(char)[] text, PGType oid) {
-        return Money(text.to!long);
+    enum pgOid = PGType.INT8;
+
+    string toPGText() const {
+        return cents.to!string;
     }
 
-    PGValue toPGValue() const {
-        return PGValue.fromText(PGType.GUESS, cents.to!string);
+    static Money fromPGText(scope const(char)[] text, PGType oid) {
+        return Money(text.to!long);
     }
 }
 ```
@@ -84,11 +86,32 @@ struct Money {
 fields, hydration, `select!DTO` and QuerySet predicates, and also as
 `Nullable!Money` and `Money[]`.
 
-`PGType.GUESS` (oid 0) lets PostgreSQL infer the type from context, which is
-right for `INSERT INTO t (geom) VALUES ($1)`. An extension type's oid is
-assigned at `CREATE EXTENSION` time, so it is not a compile-time constant;
-where inference is not enough, such as `ST_Distance($1, $2)`, return an oid
-resolved at runtime or cast in the SQL (`$1::geometry`).
+Writing:
+
+- **`toPGText`** returns the value's text form; `string`, `char[]` or
+  `const(char)[]` will do. peque adds the terminator libpq needs, and refuses
+  a NUL inside the text, where libpq would cut the value.
+- **`toPGBinary`**, optional, returns the bytes of the type's binary
+  representation, as `const(ubyte)[]`, or as `immutable(ubyte)[]`, which is
+  sent without a copy. A parameter of such a type is sent in binary. An array
+  parameter is sent as text, so an array of a type without `toPGText` does not
+  compile.
+- **`pgOid`**, optional, names the PostgreSQL type at compile time. It types
+  every value, also a NULL `Nullable!Money` and an empty `Money[]`, and in
+  `peque:orm` it is the column type of a `Money` field. Without it, values go
+  out as `PGType.GUESS` (oid 0) and PostgreSQL infers the type from the query,
+  which is right for `INSERT INTO t (geom) VALUES ($1)`. An extension type
+  relies on that, since its oid is assigned at `CREATE EXTENSION` time; where
+  inference is not enough, such as `ST_Distance($1, $2)`, cast in the SQL
+  (`$1::geometry`).
+- **`PGValue toPGValue() const`** builds the parameter itself, for full
+  control such as an oid resolved at runtime. It cannot be combined with
+  `toPGText` or `toPGBinary`. A text value is `PGValue.fromText(oid, text)`, a
+  binary one `PGValue(oid, PGFormat.BINARY, bytes)` with no terminator
+  (`PGValue` is in `peque.converter`, `PGFormat` in `peque.pg_format`). An
+  array of a type whose `toPGValue` returns binary throws `ConversionError`.
+
+Reading:
 
 - **The parameter says who owns the text.** With `scope const(char)[]`, as
   above, the reader borrows libpq's result buffer for the call: it parses the
@@ -98,15 +121,11 @@ resolved at runtime or cast in the SQL (`$1::geometry`).
   gets the copy too.
 - **`oid` is `PGType.GUESS` for array elements**, so a reader cannot tell types
   apart by oid inside an array.
-- **A parameter may be binary**: return
-  `PGValue(oid, PGFormat.BINARY, bytes)` (`PGFormat` is in `peque.pg_format`),
-  with no terminator. The bytes must be the binary representation of that
-  type, or of the type the server infers for `PGType.GUESS`. Results are
-  always read as text, so the reader stays `fromPGText`. An array parameter is
-  a text literal, so an array of such a type throws `ConversionError`, unless
-  its oid is `PGType.BYTEA`: peque writes those elements in bytea's hex form.
-- **Attributes are inferred.** `@safe` hooks give a `@safe` conversion, also
-  through `Nullable!T` and `T[]`; peque neither requires nor vouches for it.
+- **Results are always read as text**, so a type with `toPGBinary` still reads
+  with `fromPGText`.
+
+**Attributes are inferred.** `@safe` hooks give a `@safe` conversion, also
+through `Nullable!T` and `T[]`; peque neither requires nor vouches for it.
 
 ### Binary data (`bytea`)
 
@@ -126,7 +145,9 @@ const(ubyte)[] bytes = conn.execParams(
 - **Use `Bytea`, not `ubyte[]`.** `ubyte[]` converts like any other integer
   array, to `smallint[]`, and a model field declared `ubyte[]` gets a
   `SMALLINT[]` column.
-- **It is sent in binary**, the bytes as they are, so no byte needs escaping.
+- **It is an ordinary custom type**: `toPGBinary` sends a parameter in binary,
+  the bytes as they are, so no byte needs escaping; `toPGText` writes an array
+  element in bytea's hex form; `pgOid` is `PGType.BYTEA`.
 - **It is read from bytea's hex text form**, which the server sends while
   `bytea_output` is `hex`, the default. Under `escape`, reading throws
   `ConversionError`.

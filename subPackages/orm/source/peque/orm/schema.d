@@ -15,7 +15,7 @@
   *  float                  → REAL
   *  double                 → DOUBLE PRECISION
   *  string                 → TEXT
-  *  Bytea                  → BYTEA
+  *  custom type with pgOid → that type, quoted (Bytea → "bytea")
   *  Nullable!T             → PG type of T, without NOT NULL
   *
   * Override the default for a specific field with @pgType("..."):
@@ -97,7 +97,9 @@ private import std.typecons: Nullable;
 private import std.json: JSONValue;
 private import std.datetime: SysTime, DateTime, Date;
 private import std.uuid: UUID;
-private import peque.bytea: Bytea;
+private import std.string: toLower;
+private import peque.converter: hasPGOid;
+private import peque.pg_type: PGType, getPgTypeInfo, pgTypeName;
 
 private import peque.model:
     model, field, primaryKey, pgType,
@@ -116,6 +118,16 @@ private import peque.orm.registry: Bind;
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+// A custom type's pgOid, as a column type; empty without one, and for GUESS or
+// an array oid, which name no base type. The catalog name is quoted: unquoted,
+// SQL's grammar reads CHAR as character(1), a different type, and BIT as bit(1).
+private template _pgOidColumnType(T) {
+    static if (hasPGOid!T && getPgTypeInfo(T.pgOid).array_type != PGType.GUESS)
+        enum string _pgOidColumnType = `"` ~ pgTypeName(T.pgOid).toLower ~ `"`;
+    else
+        enum string _pgOidColumnType = "";
+}
 
 // Map a D type to its default PostgreSQL base type string.
 // Unwraps Nullable!T automatically.
@@ -147,8 +159,8 @@ private string _pgBaseType(T)() {
         return "TIMESTAMP";
     else static if (is(T == Date))
         return "DATE";
-    else static if (is(T == Bytea))
-        return "BYTEA";
+    else static if (_pgOidColumnType!T.length)
+        return _pgOidColumnType!T;
     else
         static assert(false,
             "No default PostgreSQL type for D type `" ~ T.stringof ~

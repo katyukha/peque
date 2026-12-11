@@ -19,6 +19,7 @@
   *  - @ginIndex / @gistIndex / @hashIndex → USING gin/gist/hash
   *  - @indexTogether / @uniqueIndexTogether → multi-column indexes
   *  - @pgType may not contradict the D type about time zones
+  *  - custom type with pgOid → exactly that catalog type
   *  - schemaSQL!Reg — all models concatenated
   *  - End-to-end: execute generated SQL, insert via ORM, verify round-trip
   **/
@@ -32,6 +33,7 @@ private import std.typecons: Nullable;
 private import std.uuid: UUID;
 
 private import peque.connection: Connection;
+private import peque.pg_type: PGType;
 private import peque.model:
     model, field, primaryKey, many2one, pgType, OnDelete,
     unique, check, pgDefault, pgNotNull,
@@ -335,6 +337,48 @@ unittest {
     auto inserted = repo.insert(p);
     assert(inserted.id >= 1);
     assert(inserted.slug == "hello-world");
+}
+
+
+// ---------------------------------------------------------------------------
+// Custom type with pgOid → exactly that catalog type
+// ---------------------------------------------------------------------------
+
+// The two oids whose names SQL's grammar reads as another type when unquoted:
+// CHAR as character(1), BIT as bit(1).
+struct InternalChar {
+    string c;
+    enum pgOid = PGType.CHAR;
+    string toPGText() const { return c; }
+}
+
+struct Bits {
+    string bits;
+    enum pgOid = PGType.BIT;
+    string toPGText() const { return bits; }
+}
+
+@model("schema_oid_cols")
+struct OidCols {
+    @primaryKey int          id;
+    @field      InternalChar flag;
+    @field      Bits         mask;
+}
+
+unittest {
+    auto c = makeConn();
+    c.exec("DROP TABLE IF EXISTS schema_oid_cols;");
+    c.exec(modelDDL!OidCols());
+    auto res = c.exec(
+        "SELECT atttypid::int, atttypmod FROM pg_attribute " ~
+        "WHERE attrelid = 'schema_oid_cols'::regclass " ~
+        "AND attname IN ('flag', 'mask') ORDER BY attname").ensureQueryOk;
+    // flag: "char", no length.
+    assert(res[0][0].get!int == PGType.CHAR, res[0][0].get!string);
+    assert(res[0][1].get!int == -1, res[0][1].get!string);
+    // mask: bit of any length, not bit(1).
+    assert(res[1][0].get!int == PGType.BIT, res[1][0].get!string);
+    assert(res[1][1].get!int == -1, res[1][1].get!string);
 }
 
 

@@ -49,6 +49,18 @@ unittest {
 }
 
 
+/// A parameter goes out in binary, and a NULL one is still typed bytea.
+unittest {
+    import peque.converter: convertToPG;
+    import peque.pg_format: PGFormat;
+    assert(convertToPG(Bytea(allBytes())).format == PGFormat.BINARY);
+
+    auto c = makeConn();
+    assert(c.execParams("SELECT pg_typeof($1)::text", Nullable!Bytea.init)
+            .ensureQueryOk[0][0].get!string == "bytea");
+}
+
+
 /// Arrays: written as hex text elements, read back with a NULL element.
 unittest {
     auto c = makeConn();

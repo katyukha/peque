@@ -5,23 +5,23 @@
   **/
 module peque.bytea;
 
-private import peque.converter.d_to_pg: PGValue;
 private import peque.pg_type: PGType, pgTypeName;
-private import peque.pg_format: PGFormat;
 private import peque.exception: ConversionError;
 
 
 /** Binary data stored in a `bytea` column, held in `bytes`.
   *
-  * It is sent as a binary parameter, the bytes as they are, and read from
-  * bytea's hex text form, which the server sends when `bytea_output` is `hex`,
-  * the default.
+  * A parameter is sent in binary, the bytes as they are; an element of an
+  * array parameter, which is text, in bytea's hex form. It is read from the hex
+  * form, which the server sends when `bytea_output` is `hex`, the default.
   *
   * Empty bytes are an empty bytea, not SQL NULL; use `Nullable!Bytea` for a
   * nullable column.
   **/
 struct Bytea {
     immutable(ubyte)[] bytes;
+
+    enum pgOid = PGType.BYTEA;
 
     this(immutable(ubyte)[] bytes) @safe pure nothrow @nogc {
         this.bytes = bytes;
@@ -32,8 +32,20 @@ struct Bytea {
         this.bytes = bytes.idup;
     }
 
-    PGValue toPGValue() const @safe pure {
-        return PGValue(PGType.BYTEA, PGFormat.BINARY, cast(const(char)[]) bytes);
+    immutable(ubyte)[] toPGBinary() const @safe pure nothrow @nogc {
+        return bytes;
+    }
+
+    /// The hex form: `\x`, then two lower-case digits per byte.
+    char[] toPGText() const @safe pure nothrow {
+        static immutable digits = "0123456789abcdef";
+        auto r = new char[2 + 2 * bytes.length];
+        r[0 .. 2] = `\x`;
+        foreach (i, b; bytes) {
+            r[2 + 2 * i]     = digits[b >> 4];
+            r[2 + 2 * i + 1] = digits[b & 0xf];
+        }
+        return r;
     }
 
     /// Reads the hex form. An array element arrives with oid GUESS: the array
