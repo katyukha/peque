@@ -445,6 +445,17 @@ unittest {
     res = c.exec("SELECT ARRAY['NULL','b']::text[]").ensureQueryOk;
     assert(res[0][0].get!(string[]) == ["NULL", "b"],
         "quoted NULL must stay the literal string \"NULL\"");
+
+    // A NULL element of an array PARAMETER arrives as NULL, distinct from the
+    // text "NULL". Checked by the server, not by peque's array reader.
+    res = c.execParams("SELECT ($1::int[])[1], ($1::int[])[2] IS NULL",
+                       [Nullable!int(1), Nullable!int.init]).ensureQueryOk;
+    assert(res[0][0].get!int == 1 && res[0][1].get!bool,
+        "a NULL element of an int[] parameter must arrive as NULL");
+    res = c.execParams("SELECT ($1::text[])[1], ($1::text[])[2] IS NULL",
+                       [Nullable!string("NULL"), Nullable!string.init]).ensureQueryOk;
+    assert(res[0][0].get!string == "NULL" && res[0][1].get!bool,
+        "the text \"NULL\" and a NULL element of a text[] parameter must stay distinct");
 }
 
 

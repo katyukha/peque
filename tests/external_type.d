@@ -14,6 +14,7 @@ private import std.algorithm.searching: canFind;
 private import peque;
 private import peque.converter: PGValue, hasPGTextReader, hasPGValueWriter, convertTextTypeToD, convertToPG;
 private import peque.pg_type: PGType;
+private import peque.pg_format: PGFormat;
 
 
 // ---------------------------------------------------------------------------
@@ -119,6 +120,47 @@ unittest {
 
     assert(c.execParams("SELECT $1::bigint", Money(-99)).ensureQueryOk
             .getValue!Money(0, 0).asCents == -99);
+}
+
+
+// ---------------------------------------------------------------------------
+// A binary parameter is sent as exactly its bytes
+// ---------------------------------------------------------------------------
+
+/// Raw bytes as a binary bytea parameter, with no terminator.
+private struct RawBytes {
+    immutable(ubyte)[] bytes;
+
+    PGValue toPGValue() const {
+        return PGValue(PGType.BYTEA, PGFormat.BINARY, cast(const(char)[]) bytes);
+    }
+}
+
+/// A NUL inside the data, a last byte that is not NUL, and an empty value,
+/// which is still not NULL. Both send paths: execParams and a prepared statement.
+unittest {
+    enum sql = "SELECT encode($1, 'hex'), $1 IS NULL";
+    auto c = makeConn();
+    auto stmt = c.prepare("binary_bytea", sql);
+
+    void check(Result res, string hex, string via) {
+        immutable got = res.getValue!string(0, 0);
+        assert(got == hex, via ~ " sent " ~ got ~ ", expected " ~ hex);
+        assert(!res.getValue!bool(0, 1), via ~ " sent an empty binary value as NULL");
+    }
+    foreach (bytes, hex; [cast(immutable(ubyte)[]) [0x00, 0x7f, 0xff]: "007fff",
+                          cast(immutable(ubyte)[]) []: ""]) {
+        check(c.execParams(sql, RawBytes(bytes)).ensureQueryOk, hex, "execParams");
+        check(stmt.exec(RawBytes(bytes)).ensureQueryOk, hex, "prepared statement");
+    }
+}
+
+/// An array parameter is a text literal, so a binary element is refused rather
+/// than spliced in. Without a terminator to drop, an empty one is no exception.
+unittest {
+    import std.exception: assertThrown;
+    convertToPG([RawBytes(cast(immutable(ubyte)[]) "abc")]).assertThrown!ConversionError;
+    convertToPG([RawBytes([])]).assertThrown!ConversionError;
 }
 
 

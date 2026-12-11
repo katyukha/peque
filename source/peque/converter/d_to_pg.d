@@ -20,6 +20,10 @@ private import peque.pg_format;
 private import peque.exception: ConversionError;
 
 /** Struct that represents value to be passed to PQexecParams.
+  *
+  * A text value ends with a NUL terminator, because libpq reads text
+  * parameters as C strings. A binary value is its bytes and nothing else:
+  * libpq sends `length` bytes of it.
   **/
 @safe pure const struct PGValue {
     PGType type;
@@ -29,8 +33,9 @@ private import peque.exception: ConversionError;
 
     this(PGType type, PGFormat format, in char[] value, in bool is_null=false) @safe pure {
         assert(
-            is_null || (value.length > 0 && value[$ - 1] == '\0'),
-             "PGValue value must be null-terminated!");
+            is_null || format != PGFormat.TEXT ||
+                (value.length > 0 && value[$ - 1] == '\0'),
+             "A text PGValue must be null-terminated!");
         // Data-driven (huge user value), so a runtime enforce rather than an
         // assert: length() casts to int for the libpq call.
         if (!(is_null || value.length < int.max))
@@ -51,8 +56,13 @@ private import peque.exception: ConversionError;
         return PGValue(type, PGFormat.TEXT, text ~ '\0');
     }
 
-    /// Compute length of value
-    int length() @trusted { return cast(int)value.length; }
+    /// Length of `value` in bytes, a text value's terminator included. libpq
+    /// reads it for binary values only.
+    int length() { return cast(int)value.length; }
+
+    /// The pointer libpq reads a non-NULL value from. Never null: libpq takes a
+    /// null pointer for SQL NULL, which an empty binary value must not become.
+    const(char)* ptr() { return value.length ? &value[0] : &"\0"[0]; }
 
     string toString() const {
         import std.conv: text;
@@ -273,8 +283,18 @@ if (isArray!T && !isSomeString!T) {
     } else {
         // Case when array is array of strings. Special handling. here to escape resulting array correctly
         result ~= value.map!((v) {
+            auto ev = convertToPG(v);
+            // Unquoted: a quoted NULL is the text "NULL".
+            if (ev.isNull)
+                return "NULL".dup;
+            // The literal is text, and a binary element has no terminator to drop.
+            if (ev.format != PGFormat.TEXT)
+                throw new ConversionError(
+                    "An array parameter is sent as text, so its elements must " ~
+                    "be text, but " ~ TI.stringof ~ " converts to binary.",
+                    TI.stringof, PGArrayType.pgTypeName);
             // We skip ending \0 symbol in value
-            auto rv = convertToPG(v).value[0 .. $-1];
+            auto rv = ev.value[0 .. $-1];
 
             // Create buffer that will contain escaped value.;
             char[] r = ['"'];
@@ -348,6 +368,11 @@ unittest {
   * extension type: its oid is assigned at CREATE EXTENSION time, so it is not
   * a compile-time constant.
   *
+  * A binary parameter is `PGValue(type, PGFormat.BINARY, bytes)`, without a
+  * terminator. The server decodes the bytes with the binary input of `type`,
+  * or of the type it infers for `PGType.GUESS`, so they must be that type's
+  * binary representation.
+  *
   * Built-in struct types are excluded, as for hasPGTextReader.
   **/
 template hasPGValueWriter(T) {
@@ -369,7 +394,7 @@ if (is(Unqual!T == struct) && !_isBuiltinPGStruct!(Unqual!T) &&
         "calls. It must be callable on a const value and return a PGValue:\n" ~
         "    PGValue toPGValue() const\n" ~
         "Build the result with PGValue.fromText(type, text), which appends the " ~
-        "NUL terminator PGValue requires. Use PGType.GUESS unless you know the " ~
+        "NUL terminator a text PGValue requires. Use PGType.GUESS unless you know the " ~
         "oid.");
 }
 

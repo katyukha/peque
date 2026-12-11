@@ -153,7 +153,9 @@ Custom types declare `toPGValue` and `fromPGText` hooks. Conversion hooks may
 carry PostgreSQL type metadata when type inference is insufficient.
 
 The text and binary conversion paths are separate. A custom `toPGValue` may send
-a parameter in binary format; results are always decoded from text, since binary
+a parameter in binary format: `PGValue` holds a text value with a NUL
+terminator and a binary value as exactly its bytes. Results are always decoded
+from text, since libpq takes one result format for the whole query and binary
 result decoding is not implemented.
 
 ### Temporal types

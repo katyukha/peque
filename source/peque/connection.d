@@ -818,7 +818,7 @@ struct Connection {
                 pValues[i]  = null;
                 pLengths[i] = 0;
             } else {
-                pValues[i]  = &v.value[0];
+                pValues[i]  = v.ptr;
                 pLengths[i] = v.length;
             }
         }
@@ -1138,7 +1138,7 @@ struct PreparedStatement {
                     param_values[i]  = null;
                     param_lengths[i] = 0;
                 } else {
-                    param_values[i]  = &values[i].value[0];
+                    param_values[i]  = values[i].ptr;
                     param_lengths[i] = values[i].length;
                 }
             }

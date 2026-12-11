@@ -97,6 +97,12 @@ resolved at runtime or cast in the SQL (`$1::geometry`).
   gets the copy too.
 - **`oid` is `PGType.GUESS` for array elements**, so a reader cannot tell types
   apart by oid inside an array.
+- **A parameter may be binary**: return
+  `PGValue(oid, PGFormat.BINARY, bytes)` (`PGFormat` is in `peque.pg_format`),
+  with no terminator. The bytes must be the binary representation of that
+  type, or of the type the server infers for `PGType.GUESS`. Results are
+  always read as text, so the reader stays `fromPGText`. An array parameter is
+  a text literal, so an array of such a type throws `ConversionError`.
 - **Attributes are inferred.** `@safe` hooks give a `@safe` conversion, also
   through `Nullable!T` and `T[]`; peque neither requires nor vouches for it.
 

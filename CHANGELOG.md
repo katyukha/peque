@@ -42,6 +42,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   process** (`peque:vibe`). The wait now throws `ConnectionError`.
 - **The duplicate of libpq's socket that `VibeWaitStrategy` holds during a wait
   is close-on-exec**, like libpq's socket (`peque:vibe`).
+- **A binary parameter from a custom `toPGValue` is sent as exactly its bytes.**
+  `PGValue` required a NUL terminator for every format and sent it as data, and
+  an empty binary value could not be sent. The terminator is now for text
+  values only. An array of such a type throws `ConversionError`: array
+  parameters are text.
+- **An array parameter with a NULL element failed with a range error**, such as
+  `[Nullable!int(1), Nullable!int.init]`. The element is now sent as NULL.
 
 ---
 
