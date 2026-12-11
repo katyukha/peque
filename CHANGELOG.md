@@ -40,6 +40,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   fibers run in between.
 - **Running out of file descriptors during a query under vibe.d crashed the
   process** (`peque:vibe`). The wait now throws `ConnectionError`.
+- **The duplicate of libpq's socket that `VibeWaitStrategy` holds during a wait
+  is close-on-exec**, like libpq's socket (`peque:vibe`).
 
 ---
 

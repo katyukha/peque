@@ -317,6 +317,46 @@ unittest {
 }
 
 
+/// The duplicate a read wait holds is close-on-exec, like libpq's socket.
+version (linux)
+unittest {
+    runVibeTest({
+        import std.conv: to;
+        import std.file: dirEntries, readLink, SpanMode;
+        import std.path: baseName;
+        import core.sys.posix.fcntl: fcntl, F_GETFD, FD_CLOEXEC;
+
+        auto conn = vibeConnect();
+        auto pconn = &conn;
+        immutable sock = readLink(text("/proc/self/fd/", conn.socketFd()));
+
+        auto waiter = runTask(() nothrow {
+            try pconn.exec("SELECT pg_sleep(0.3)");
+            catch (Exception) {}
+        });
+        sleep(50.msecs);   // the waiter is in its read wait by now
+
+        // Both descriptors of the socket name the same kernel object.
+        size_t ofSocket, inheritable;
+        foreach (e; dirEntries("/proc/self/fd", SpanMode.shallow)) {
+            string target;
+            try target = readLink(e.name);
+            catch (Exception) continue;   // the listing's own fd, closed by now
+            if (target != sock) continue;
+            ++ofSocket;
+            if (!(fcntl(e.name.baseName.to!int, F_GETFD) & FD_CLOEXEC))
+                ++inheritable;
+        }
+        waiter.join();
+
+        assert(ofSocket == 2,
+            text(ofSocket, " descriptors of the socket during a wait, expected 2"));
+        assert(inheritable == 0,
+            text(inheritable, " descriptors of the socket are not close-on-exec"));
+    });
+}
+
+
 /// A read wait that cannot duplicate libpq's fd, because the process is out
 /// of descriptors, throws ConnectionError.
 unittest {
@@ -326,9 +366,9 @@ unittest {
     runVibeTest({
         auto conn = vibeConnect();
 
-        // dup takes the lowest free number, so a soft limit equal to it makes
-        // the next dup fail. The limit is process-wide: no other thread may
-        // open descriptors while it is lowered.
+        // A duplicate takes the lowest free number, so a soft limit equal to
+        // it makes the strategy's duplicate fail. The limit is process-wide:
+        // no other thread may open descriptors while it is lowered.
         immutable lowestFree = dup(conn.socketFd());
         assert(lowestFree >= 0);
         close(lowestFree);
@@ -343,7 +383,7 @@ unittest {
         bool thrown;
         try conn.exec("SELECT pg_sleep(0.01)");
         catch (ConnectionError) thrown = true;
-        assert(thrown, "the wait did not report the failed dup()");
+        assert(thrown, "the wait did not report the failed duplicate");
     });
 }
 

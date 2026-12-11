@@ -15,7 +15,7 @@ module peque.vibe.wait_strategy;
 private import core.stdc.errno : errno, EINTR;
 private import core.stdc.string : strerror;
 private import core.sys.posix.poll : poll, pollfd, POLLIN, POLLOUT;
-private import core.sys.posix.unistd : dup;
+private import core.sys.posix.fcntl : fcntl;
 private import core.time : Duration, MonoTime, msecs, usecs;
 private import std.string : fromStringz;
 
@@ -24,16 +24,23 @@ private import vibe.core.core : createFileDescriptorEvent, FileDescriptorEvent, 
 private import peque.exception : ConnectionError;
 private import peque.wait_strategy : isWaitStrategy, hasTimedWait, WaitMask;
 
+// druntime defines F_DUPFD_CLOEXEC for only some systems; these are the
+// values of the C headers.
+version (linux)        private enum F_DUPFD_CLOEXEC = 1030;
+else version (OSX)     private enum F_DUPFD_CLOEXEC = 67;
+else version (FreeBSD) private enum F_DUPFD_CLOEXEC = 17;
+else private import core.sys.posix.fcntl : F_DUPFD_CLOEXEC;
 
 /** WaitStrategy that yields the current vibe.d fiber until the libpq socket
   * is ready, allowing other tasks to run in the meantime.
   *
-  * Read waits go through vibe.d's FileDescriptorEvent on a dup(2) of libpq's
+  * Read waits go through vibe.d's FileDescriptorEvent on a duplicate of libpq's
   * fd. FileDescriptorEvent adopts the fd and closes it when released, so it
   * must not get libpq's own. The duplicate shares the kernel socket, so it
-  * turns readable together with the original. Duplicate and event are made
-  * per call: a cached pair would have to be closed with the connection, and
-  * wait strategies have no hook for that.
+  * turns readable together with the original, and it is close-on-exec, like
+  * libpq's socket. Duplicate and event are made per call: a cached pair would
+  * have to be closed with the connection, and wait strategies have no hook for
+  * that.
   *
   * Waits that include writability (`write`, `readWrite`) cannot use
   * FileDescriptorEvent, which waits only for reads (it asserts so), and
@@ -71,10 +78,11 @@ struct VibeWaitStrategy {
     }
 
     private static FileDescriptorEvent _readEvent(int fd) @trusted {
-        immutable dupFd = dup(fd);
+        // dup(2) would clear close-on-exec, which libpq sets on its socket.
+        immutable dupFd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
         if (dupFd < 0)
-            throw new ConnectionError("dup() failed while waiting for the server: "
-                ~ strerror(errno).fromStringz.idup);
+            throw new ConnectionError("Cannot duplicate the socket while waiting "
+                ~ "for the server: " ~ strerror(errno).fromStringz.idup);
         return createFileDescriptorEvent(dupFd, FileDescriptorEvent.Trigger.read);
     }
 
