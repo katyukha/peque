@@ -3,6 +3,7 @@ module peque;
 public import peque.connection:    Connection, Transaction, OnSuccess, IsolationLevel,
                                    PreparedStatement, Notification;
 public import peque.result:        Result;
+public import peque.bytea:         Bytea;
 public import peque.wait_strategy: isWaitStrategy, hasTimedWait, WaitMask,
                                    PollWaitStrategy, MockWaitStrategy, MockWS;
 public import peque.query_context: isQueryContext, hasTransaction;

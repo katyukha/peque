@@ -155,12 +155,17 @@ unittest {
     }
 }
 
-/// An array parameter is a text literal, so a binary element is refused rather
-/// than spliced in. Without a terminator to drop, an empty one is no exception.
+/// An array parameter is a text literal. A binary element of any type but
+/// bytea, whose text form peque derives from the bytes, is refused rather than
+/// spliced in.
 unittest {
     import std.exception: assertThrown;
-    convertToPG([RawBytes(cast(immutable(ubyte)[]) "abc")]).assertThrown!ConversionError;
-    convertToPG([RawBytes([])]).assertThrown!ConversionError;
+    static struct BinaryInt4 {
+        PGValue toPGValue() const {
+            return PGValue(PGType.INT4, PGFormat.BINARY, "\x00\x00\x00\x01");
+        }
+    }
+    convertToPG([BinaryInt4()]).assertThrown!ConversionError;
 }
 
 

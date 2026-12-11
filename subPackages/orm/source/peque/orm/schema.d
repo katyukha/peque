@@ -15,6 +15,7 @@
   *  float                  → REAL
   *  double                 → DOUBLE PRECISION
   *  string                 → TEXT
+  *  Bytea                  → BYTEA
   *  Nullable!T             → PG type of T, without NOT NULL
   *
   * Override the default for a specific field with @pgType("..."):
@@ -96,6 +97,7 @@ private import std.typecons: Nullable;
 private import std.json: JSONValue;
 private import std.datetime: SysTime, DateTime, Date;
 private import std.uuid: UUID;
+private import peque.bytea: Bytea;
 
 private import peque.model:
     model, field, primaryKey, pgType,
@@ -145,6 +147,8 @@ private string _pgBaseType(T)() {
         return "TIMESTAMP";
     else static if (is(T == Date))
         return "DATE";
+    else static if (is(T == Bytea))
+        return "BYTEA";
     else
         static assert(false,
             "No default PostgreSQL type for D type `" ~ T.stringof ~

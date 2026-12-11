@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **`Bytea`** for `bytea` columns: sent as a binary parameter and read from the
+  hex text form, also as `Nullable!Bytea`, in arrays and as an ORM model field
+  (`BYTEA`). `ubyte[]` still converts to `smallint[]`.
 - **`Transaction.transaction()`**: code generic over the query context opens a
   unit of work the same way on a `Connection` (a transaction) and on a
   `Transaction` (a savepoint). `hasTransaction!Ctx` tells whether a context
@@ -45,8 +48,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **A binary parameter from a custom `toPGValue` is sent as exactly its bytes.**
   `PGValue` required a NUL terminator for every format and sent it as data, and
   an empty binary value could not be sent. The terminator is now for text
-  values only. An array of such a type throws `ConversionError`: array
-  parameters are text.
+  values only. An array of such a type throws `ConversionError`, unless it is
+  bytea: array parameters are text.
 - **An array parameter with a NULL element failed with a range error**, such as
   `[Nullable!int(1), Nullable!int.init]`. The element is now sent as NULL.
 

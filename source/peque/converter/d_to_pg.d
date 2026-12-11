@@ -76,6 +76,18 @@ private import peque.exception: ConversionError;
 }
 
 
+// bytea's text form: its binary form, the bytes, in hex.
+private char[] _byteaHex(scope const(char)[] bytes) @safe pure nothrow {
+    static immutable digits = "0123456789abcdef";
+    auto r = new char[2 + 2 * bytes.length];
+    r[0 .. 2] = `\x`;
+    foreach (i, c; bytes) {
+        r[2 + 2 * i]     = digits[(cast(ubyte) c) >> 4];
+        r[2 + 2 * i + 1] = digits[(cast(ubyte) c) & 0xf];
+    }
+    return r;
+}
+
 /** Convert provided D value to PGValue
   **/
 PGValue convertToPG(T) (in T value)
@@ -287,14 +299,17 @@ if (isArray!T && !isSomeString!T) {
             // Unquoted: a quoted NULL is the text "NULL".
             if (ev.isNull)
                 return "NULL".dup;
-            // The literal is text, and a binary element has no terminator to drop.
-            if (ev.format != PGFormat.TEXT)
+            // The literal is text. A binary element has no terminator to drop,
+            // and only bytea's text form can be derived from its binary one.
+            if (ev.format != PGFormat.TEXT && ev.type != PGType.BYTEA)
                 throw new ConversionError(
                     "An array parameter is sent as text, so its elements must " ~
-                    "be text, but " ~ TI.stringof ~ " converts to binary.",
+                    "be text or bytea, but " ~ TI.stringof ~ " converts to binary " ~
+                    ev.type.pgTypeName ~ ".",
                     TI.stringof, PGArrayType.pgTypeName);
-            // We skip ending \0 symbol in value
-            auto rv = ev.value[0 .. $-1];
+            // Text drops its terminator; a binary bytea becomes its hex form.
+            auto rv = ev.format == PGFormat.TEXT ? ev.value[0 .. $-1]
+                                                 : _byteaHex(ev.value);
 
             // Create buffer that will contain escaped value.;
             char[] r = ['"'];

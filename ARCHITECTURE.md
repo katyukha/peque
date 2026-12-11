@@ -152,6 +152,13 @@ dates, times and nullable values.
 Custom types declare `toPGValue` and `fromPGText` hooks. Conversion hooks may
 carry PostgreSQL type metadata when type inference is insufficient.
 
+`Bytea` (`peque.bytea`) is built on these hooks rather than on `ubyte[]`, which
+converts as an array of `smallint`. It is sent as a binary parameter and read
+from bytea's hex text form. In an array parameter, which is a text literal, the
+array converter writes a binary bytea element in hex; it refuses a binary
+element of any other type, because only bytea's text form follows from its
+binary one.
+
 The text and binary conversion paths are separate. A custom `toPGValue` may send
 a parameter in binary format: `PGValue` holds a text value with a NUL
 terminator and a binary value as exactly its bytes. Results are always decoded
@@ -379,8 +386,8 @@ features. Notable limitations include:
 
 - monetary/decimal type support is incomplete;
 - binary result wire format is not implemented;
-- `bytea` text serialization/deserialization is not implemented; JSON and JSONB
-  use the documented built-in mapping;
+- `bytea` is read only in its hex text form (`bytea_output = hex`, the
+  default); JSON and JSONB use the documented built-in mapping;
 - arrays are currently one-dimensional;
 - nested EXISTS subqueries are not supported;
 - lazy loading is not implemented;

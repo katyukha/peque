@@ -48,6 +48,7 @@ these subpackages with the scrutiny you would give any young dependency.
 | `float`, `double` | `real`, `double precision` (incl. `NaN`, `Infinity`, `-Infinity`) |
 | `bool` | `boolean` |
 | `UUID` | `uuid` |
+| `Bytea` | `bytea`, see [Binary data](#binary-data-bytea) |
 | `Date` | `date` |
 | `DateTime` | `timestamp` |
 | `SysTime` | `timestamptz` |
@@ -102,9 +103,37 @@ resolved at runtime or cast in the SQL (`$1::geometry`).
   with no terminator. The bytes must be the binary representation of that
   type, or of the type the server infers for `PGType.GUESS`. Results are
   always read as text, so the reader stays `fromPGText`. An array parameter is
-  a text literal, so an array of such a type throws `ConversionError`.
+  a text literal, so an array of such a type throws `ConversionError`, unless
+  its oid is `PGType.BYTEA`: peque writes those elements in bytea's hex form.
 - **Attributes are inferred.** `@safe` hooks give a `@safe` conversion, also
   through `Nullable!T` and `T[]`; peque neither requires nor vouches for it.
+
+### Binary data (`bytea`)
+
+`Bytea` holds the bytes of a `bytea` column in its `bytes` field, an
+`immutable(ubyte)[]`:
+
+```d
+import std.base64 : Base64;
+
+auto avatar = Bytea(Base64.decode(encoded));   // keeps a copy of the bytes
+conn.execParams("UPDATE res_partner SET avatar = $1 WHERE id = $2", avatar, id);
+
+const(ubyte)[] bytes = conn.execParams(
+    "SELECT avatar FROM res_partner WHERE id = $1", id)[0][0].get!Bytea.bytes;
+```
+
+- **Use `Bytea`, not `ubyte[]`.** `ubyte[]` converts like any other integer
+  array, to `smallint[]`, and a model field declared `ubyte[]` gets a
+  `SMALLINT[]` column.
+- **It is sent in binary**, the bytes as they are, so no byte needs escaping.
+- **It is read from bytea's hex text form**, which the server sends while
+  `bytea_output` is `hex`, the default. Under `escape`, reading throws
+  `ConversionError`.
+- **Empty is not NULL.** `Bytea(null)` is an empty bytea; a nullable column is
+  `Nullable!Bytea`.
+- **Arrays work both ways.** In the ORM, a `Bytea` field maps to `BYTEA`; a
+  `Bytea[]` field needs `@pgType("BYTEA[]")`, as other arrays do.
 
 ### Time zones
 
