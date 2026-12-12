@@ -15,7 +15,7 @@
   *  float                  → REAL
   *  double                 → DOUBLE PRECISION
   *  string                 → TEXT
-  *  custom type with pgOid → that type, quoted (Bytea → "bytea")
+  *  custom type with pgOid → that type, as PostgreSQL spells it (Bytea → bytea)
   *  Nullable!T             → PG type of T, without NOT NULL
   *
   * Override the default for a specific field with @pgType("..."):
@@ -97,9 +97,8 @@ private import std.typecons: Nullable;
 private import std.json: JSONValue;
 private import std.datetime: SysTime, DateTime, Date;
 private import std.uuid: UUID;
-private import std.string: toLower;
 private import peque.converter: hasPGOid;
-private import peque.pg_type: PGType, getPgTypeInfo, pgTypeName;
+private import peque.pg_type: PGType, getPgTypeInfo;
 
 private import peque.model:
     model, field, primaryKey, pgType,
@@ -120,11 +119,11 @@ private import peque.orm.registry: Bind;
 // ---------------------------------------------------------------------------
 
 // A custom type's pgOid, as a column type; empty without one, and for GUESS or
-// an array oid, which name no base type. The catalog name is quoted: unquoted,
-// SQL's grammar reads CHAR as character(1), a different type, and BIT as bit(1).
+// an array oid, which name no base type. Spelt by sql_name, not the enum's
+// name: unquoted, CHAR and BIT are character(1) and bit(1).
 private template _pgOidColumnType(T) {
     static if (hasPGOid!T && getPgTypeInfo(T.pgOid).array_type != PGType.GUESS)
-        enum string _pgOidColumnType = `"` ~ pgTypeName(T.pgOid).toLower ~ `"`;
+        enum string _pgOidColumnType = getPgTypeInfo(T.pgOid).sql_name;
     else
         enum string _pgOidColumnType = "";
 }

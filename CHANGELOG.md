@@ -16,6 +16,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `toPGText` in an array), quotes array elements, and uses `pgOid` to type
   NULL values, empty arrays and the ORM column. `toPGValue` still works; a type
   declares one protocol or the other. Misdeclared hooks are compile errors.
+- **`PGTypeInfo.name` and `PGTypeInfo.sql_name`** (`peque.pg_type`): a type's
+  `PGType` member name, and its name as PostgreSQL spells it in SQL, such as
+  `timestamp with time zone` or `"char"`, for DDL.
 - **`Transaction.transaction()`**: code generic over the query context opens a
   unit of work the same way on a `Connection` (a transaction) and on a
   `Transaction` (a savepoint). `hasTransaction!Ctx` tells whether a context
