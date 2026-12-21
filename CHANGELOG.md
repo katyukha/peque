@@ -11,11 +11,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **`Bytea`** for `bytea` columns: sent as a binary parameter and read from the
   hex text form, also as `Nullable!Bytea`, in arrays and as an ORM model field
   (`BYTEA`). `ubyte[]` still converts to `smallint[]`.
-- **Typed custom-type hooks**: `toPGText`, `toPGBinary` and `enum pgOid`.
+- **Typed custom-type hooks**: `toPGText`, `toPGBinary` and `enum pgType`.
   Peque picks the format (binary for a scalar when the type has `toPGBinary`,
-  `toPGText` in an array), quotes array elements, and uses `pgOid` to type
-  NULL values, empty arrays and the ORM column. `toPGValue` still works; a type
-  declares one protocol or the other. Misdeclared hooks are compile errors.
+  `toPGText` in an array), quotes array elements, and uses `pgType` to type
+  NULL values, empty arrays and the ORM column. `pgType` names a built-in type
+  and is required with `toPGBinary`, so binary bytes are never decoded as a
+  type the server inferred. `toPGValue` still works; a type declares one
+  protocol or the other. Misdeclared hooks are compile errors.
 - **`PGTypeInfo.name` and `PGTypeInfo.sql_name`** (`peque.pg_type`): a type's
   `PGType` member name, and its name as PostgreSQL spells it in SQL, such as
   `timestamp with time zone` or `"char"`, for DDL.
@@ -26,10 +28,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
-- **`toPGText`, `toPGBinary` and `pgOid` are hook names** (breaking). A type
+- **`toPGText`, `toPGBinary` and `pgType` are hook names** (breaking). A type
   that declares `toPGValue` and a method with one of these names no longer
   compiles. If `toPGValue` only wraps `toPGText`, delete it; otherwise rename
-  the method. A `pgOid` member must be a `PGType` known at compile time.
+  the method. A `pgType` member must be a `PGType` member known at compile
+  time, other than `GUESS`.
 - **`Links.set` applies whole or not at all, in a transaction or not**
   (`peque:orm`). It ran two statements, so outside a transaction a failure
   between them could leave links removed but the new ones missing. It is now

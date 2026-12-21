@@ -19,7 +19,7 @@
   *  - @ginIndex / @gistIndex / @hashIndex → USING gin/gist/hash
   *  - @indexTogether / @uniqueIndexTogether → multi-column indexes
   *  - @pgType may not contradict the D type about time zones
-  *  - custom type with pgOid → exactly that catalog type
+  *  - custom type with pgType → exactly that catalog type
   *  - schemaSQL!Reg — all models concatenated
   *  - End-to-end: execute generated SQL, insert via ORM, verify round-trip
   **/
@@ -341,20 +341,20 @@ unittest {
 
 
 // ---------------------------------------------------------------------------
-// Custom type with pgOid → exactly that catalog type
+// Custom type with pgType → exactly that catalog type
 // ---------------------------------------------------------------------------
 
 // The two oids whose names SQL's grammar reads as another type when unquoted:
 // CHAR as character(1), BIT as bit(1).
 struct InternalChar {
     string c;
-    enum pgOid = PGType.CHAR;
+    enum pgType = PGType.CHAR;
     string toPGText() const { return c; }
 }
 
 struct Bits {
     string bits;
-    enum pgOid = PGType.BIT;
+    enum pgType = PGType.BIT;
     string toPGText() const { return bits; }
 }
 

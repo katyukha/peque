@@ -70,7 +70,7 @@ struct Money {
     private long cents;
     this(long c) { cents = c; }
 
-    enum pgOid = PGType.INT8;
+    enum pgType = PGType.INT8;
 
     string toPGText() const {
         return cents.to!string;
@@ -93,17 +93,21 @@ Writing:
   a NUL inside the text, where libpq would cut the value.
 - **`toPGBinary`**, optional, returns the bytes of the type's binary
   representation, as `const(ubyte)[]`, or as `immutable(ubyte)[]`, which is
-  sent without a copy. A parameter of such a type is sent in binary. An array
-  parameter is sent as text, so an array of a type without `toPGText` does not
-  compile.
-- **`pgOid`**, optional, names the PostgreSQL type at compile time. It types
-  every value, also a NULL `Nullable!Money` and an empty `Money[]`, and in
-  `peque:orm` it is the column type of a `Money` field. Without it, values go
-  out as `PGType.GUESS` (oid 0) and PostgreSQL infers the type from the query,
-  which is right for `INSERT INTO t (geom) VALUES ($1)`. An extension type
-  relies on that, since its oid is assigned at `CREATE EXTENSION` time; where
-  inference is not enough, such as `ST_Distance($1, $2)`, cast in the SQL
-  (`$1::geometry`).
+  sent without a copy. A parameter of such a type is sent in binary, and the
+  type must declare `pgType`: PostgreSQL decodes binary by the parameter's
+  type, so untyped bytes would be read as whatever type the query implies. An
+  array parameter is sent as text, so an array of a type without `toPGText`
+  does not compile.
+- **`pgType`** names the PostgreSQL type at compile time: a built-in type, a
+  member of `PGType` other than `GUESS`. It types every value, also a NULL
+  `Nullable!Money` and an empty `Money[]`, and in `peque:orm` it is the column
+  type of a `Money` field, which the field's own `@pgType("...")` overrides.
+  Without it, values go out as `PGType.GUESS` (oid 0)
+  and PostgreSQL infers the type from the query, which is right for
+  `INSERT INTO t (geom) VALUES ($1)`. An extension type relies on that, since
+  its oid is assigned at `CREATE EXTENSION` time and differs between
+  databases; where inference is not enough, such as `ST_Distance($1, $2)`, cast
+  in the SQL (`$1::geometry`).
 - **`PGValue toPGValue() const`** builds the parameter itself, for full
   control such as an oid resolved at runtime. It cannot be combined with
   `toPGText` or `toPGBinary`. A text value is `PGValue.fromText(oid, text)`, a
@@ -147,7 +151,7 @@ const(ubyte)[] bytes = conn.execParams(
   `SMALLINT[]` column.
 - **It is an ordinary custom type**: `toPGBinary` sends a parameter in binary,
   the bytes as they are, so no byte needs escaping; `toPGText` writes an array
-  element in bytea's hex form; `pgOid` is `PGType.BYTEA`.
+  element in bytea's hex form; `pgType` is `PGType.BYTEA`.
 - **It is read from bytea's hex text form**, which the server sends while
   `bytea_output` is `hex`, the default. Under `escape`, reading throws
   `ConversionError`.

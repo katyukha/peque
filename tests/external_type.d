@@ -13,7 +13,7 @@ private import std.algorithm.searching: canFind;
 
 private import peque;
 private import peque.converter: PGValue, hasPGTextReader, hasPGValueWriter, convertTextTypeToD, convertToPG,
-                               hasPGTextWriter, hasPGBinaryWriter, hasPGOid;
+                               hasPGTextWriter, hasPGBinaryWriter, hasPGType;
 private import peque.pg_type: PGType;
 private import peque.pg_format: PGFormat;
 
@@ -171,21 +171,21 @@ unittest {
 
 
 // ---------------------------------------------------------------------------
-// Typed writer hooks: toPGText, toPGBinary, pgOid
+// Typed writer hooks: toPGText, toPGBinary, pgType
 // ---------------------------------------------------------------------------
 
 /// A JSON document stored as jsonb, written through the typed hooks.
 struct Doc {
     string json;
-    enum pgOid = PGType.JSONB;
+    enum pgType = PGType.JSONB;
     string toPGText() const { return json; }
     static Doc fromPGText(string text, PGType oid) { return Doc(text); }
 }
 
 unittest {
-    static assert(hasPGTextWriter!Doc && !hasPGBinaryWriter!Doc && hasPGOid!Doc);
-    static assert(hasPGTextWriter!Bytea && hasPGBinaryWriter!Bytea && hasPGOid!Bytea);
-    static assert(!hasPGOid!Money, "pgOid is optional");
+    static assert(hasPGTextWriter!Doc && !hasPGBinaryWriter!Doc && hasPGType!Doc);
+    static assert(hasPGTextWriter!Bytea && hasPGBinaryWriter!Bytea && hasPGType!Bytea);
+    static assert(!hasPGType!Money, "pgType is optional");
 
     // Near misses do not qualify, so convertToPG names the expected signature.
     static struct NonConstText { string toPGText() { return ""; } }
@@ -194,27 +194,48 @@ unittest {
     static assert(!hasPGTextWriter!NonConstText && !hasPGTextWriter!IntText);
     static assert(!hasPGBinaryWriter!TextBinary);
 
-    // A misdeclared pgOid, or a second writer, is an error rather than ignored.
+    // A misdeclared pgType, or a second writer, is an error rather than ignored.
     static struct RuntimeOid {
-        PGType pgOid() const { return PGType.TEXT; }
+        PGType pgType() const { return PGType.TEXT; }
         string toPGText() const { return ""; }
     }
     static struct TwoWriters {
         PGValue toPGValue() const { return PGValue.fromText(PGType.GUESS, "a"); }
         string toPGText() const { return "b"; }
     }
-    static assert(!hasPGOid!RuntimeOid);
+    static assert(!hasPGType!RuntimeOid);
     static assert(!__traits(compiles, convertToPG(RuntimeOid())));
     static assert(!__traits(compiles, convertToPG(TwoWriters())));
 
+    // pgType names a built-in type. Any other oid differs between databases, so
+    // in one of them it is another type; GUESS is said by leaving pgType out.
+    static struct ForeignOid {
+        enum pgType = cast(PGType) 999_999;
+        string toPGText() const { return ""; }
+    }
+    static struct GuessOid {
+        enum pgType = PGType.GUESS;
+        string toPGText() const { return ""; }
+    }
+    static assert(!__traits(compiles, convertToPG(ForeignOid())));
+    static assert(!__traits(compiles, convertToPG(GuessOid())));
+
+    // Binary bytes are one type's representation. Untyped, the server would
+    // decode them as whatever type the query implies: text, a bigint...
+    static struct UntypedBinary { immutable(ubyte)[] toPGBinary() const { return null; } }
+    static assert(!__traits(compiles, convertToPG(UntypedBinary())));
+
     // An array parameter is text: a type with only a binary form is refused at
     // compile time, not when the array is sent.
-    static struct BinaryOnly { immutable(ubyte)[] toPGBinary() const { return null; } }
+    static struct BinaryOnly {
+        enum pgType = PGType.BYTEA;
+        immutable(ubyte)[] toPGBinary() const { return null; }
+    }
     static assert(__traits(compiles, convertToPG(BinaryOnly())));
     static assert(!__traits(compiles, convertToPG([BinaryOnly()])));
 }
 
-/// Typed by pgOid, also when NULL and in an array, where the text is quoted;
+/// Typed by pgType, also when NULL and in an array, where the text is quoted;
 /// a NUL inside the text is refused.
 unittest {
     import std.exception: assertThrown;
@@ -227,7 +248,7 @@ unittest {
 
     assert(c.execParams("SELECT pg_typeof($1)::text", Nullable!Doc.init)
             .ensureQueryOk[0][0].get!string == "jsonb",
-        "a NULL Nullable!Doc must be typed by pgOid");
+        "a NULL Nullable!Doc must be typed by pgType");
 
     res = c.execParams("SELECT pg_typeof($1)::text, ($1)[1]->>'q', ($1)[2] IS NULL",
                        [Nullable!Doc(Doc(json)), Nullable!Doc.init]).ensureQueryOk;

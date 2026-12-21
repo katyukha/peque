@@ -21,7 +21,7 @@ private import peque.exception: ConversionError;
 struct Bytea {
     immutable(ubyte)[] bytes;
 
-    enum pgOid = PGType.BYTEA;
+    enum pgType = PGType.BYTEA;
 
     this(immutable(ubyte)[] bytes) @safe pure nothrow @nogc {
         this.bytes = bytes;

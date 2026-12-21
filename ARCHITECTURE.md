@@ -151,11 +151,16 @@ dates, times and nullable values.
 
 Custom types read through `fromPGText` and write through one of two protocols.
 The typed hooks are `toPGText` and `toPGBinary`, each optional, with the
-PostgreSQL type as a compile-time `pgOid`. Peque chooses the format: a scalar
+PostgreSQL type as a compile-time `pgType`. Peque chooses the format: a scalar
 parameter goes binary when the type has `toPGBinary`, and an array element,
 which is part of a text literal, uses `toPGText`. An array of a type without
-`toPGText` does not compile. `pgOid` also types a NULL value and an empty
-array, and gives the ORM column type. The other protocol is `toPGValue`, which
+`toPGText` does not compile. `pgType` also types a NULL value and an empty
+array, and gives the ORM column type. It must be a built-in type, since any
+other oid differs between databases, and `toPGBinary` requires it: the server
+decodes binary by the parameter's type, so an untyped binary value would be
+read as whatever type the query implies. A type without `pgType` is sent as
+text with oid 0 and typed by the server from the query, which is how an
+extension type is sent. The other protocol is `toPGValue`, which
 returns a whole `PGValue` and leaves the format to the type; an array of such a
 type is accepted only when the element comes back as text. A type declares one
 protocol, not both, and a misdeclared hook is a compile error.

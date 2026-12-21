@@ -429,8 +429,10 @@ template hasPGTextWriter(T) {
   *
   *     const(ubyte)[] toPGBinary() const;   // immutable(ubyte)[] will do
   *
-  * The bytes must be the binary representation of T's PostgreSQL type (see
-  * hasPGOid). A parameter of such a type is sent in binary; an array of them
+  * The bytes must be the binary representation of T's PostgreSQL type, which
+  * T must declare (see hasPGType): the server decodes binary by the parameter's
+  * type, and would otherwise infer one from the query. A parameter of such a
+  * type is sent in binary; an array of them
   * still needs toPGText. Bytes returned immutable are sent as they are; others
   * are copied, since they may point into the value, which peque holds only
   * while converting it.
@@ -444,19 +446,22 @@ template hasPGBinaryWriter(T) {
 
 /** True when T names its PostgreSQL type at compile time:
   *
-  *     enum pgOid = PGType.JSONB;
+  *     enum pgType = PGType.JSONB;
   *
-  * It is the oid of the values toPGText and toPGBinary produce, and of a NULL
+  * It is the type of the values toPGText and toPGBinary produce, and of a NULL
   * `Nullable!T` and an empty `T[]`; peque:orm makes it the column type of a T
-  * field. Without it, values go out as `PGType.GUESS` and the server infers the
-  * type from the query, which an extension type needs: its oid is assigned at
-  * CREATE EXTENSION time.
+  * field. Required with toPGBinary. Without it, values go out as
+  * `PGType.GUESS` and the server infers the type from the query, which an
+  * extension type needs: its oid is assigned at CREATE EXTENSION time.
+  *
+  * Writing a T requires a built-in type: not GUESS, and not an oid outside
+  * PGType, which would name a different type, or none, in another database.
   **/
-template hasPGOid(T) {
+template hasPGType(T) {
     private alias U = Unqual!T;
-    enum hasPGOid =
+    enum hasPGType =
         is(U == struct) && !_isBuiltinPGStruct!U &&
-        __traits(compiles, { enum PGType oid = U.pgOid; });
+        __traits(compiles, { enum PGType oid = U.pgType; });
 }
 
 // Declares a writer hook, well-formed or not: convertToPG writes such a struct,
@@ -464,7 +469,7 @@ template hasPGOid(T) {
 private enum _declaresWriterHook(U) =
     is(U == struct) && !_isBuiltinPGStruct!U &&
     (__traits(hasMember, U, "toPGValue")  || __traits(hasMember, U, "toPGText") ||
-     __traits(hasMember, U, "toPGBinary") || __traits(hasMember, U, "pgOid"));
+     __traits(hasMember, U, "toPGBinary") || __traits(hasMember, U, "pgType"));
 
 // Name the expected signature, instead of "none of the overloads are callable";
 // see the reader counterpart in pg_to_d.d.
@@ -493,12 +498,25 @@ private void _assertWriterHooks(U)() {
             U.stringof ~ " declares toPGBinary, but not with the signature peque " ~
             "calls. It must be callable on a const value and return bytes:\n" ~
             "    const(ubyte)[] toPGBinary() const   // immutable(ubyte)[] will do");
-    static if (__traits(hasMember, U, "pgOid"))
-        static assert(hasPGOid!U,
-            U.stringof ~ " declares pgOid, but not as a PGType known at compile " ~
-            "time:\n    enum pgOid = PGType.JSONB;");
+    static if (__traits(hasMember, U, "pgType"))
+        static assert(hasPGType!U,
+            U.stringof ~ " declares pgType, but not as a PGType known at compile " ~
+            "time:\n    enum pgType = PGType.JSONB;");
+    static if (hasPGType!U)
+        static assert(getPgTypeInfo(U.pgType).sql_name.length,
+            U.stringof ~ ".pgType names no built-in PostgreSQL type. Any other " ~
+            "type's oid differs from database to database. To let the server " ~
+            "infer the type, as an extension type such as geometry needs, leave " ~
+            "pgType out.");
+    static if (hasPGBinaryWriter!U)
+        static assert(hasPGType!U,
+            U.stringof ~ " declares toPGBinary but no pgType. Binary bytes are " ~
+            "one type's representation, and untyped, the server would decode " ~
+            "them as whatever type the query implies. Declare the type:\n" ~
+            "    enum pgType = PGType.BYTEA;\n" ~
+            "or write text alone, with toPGText.");
     static assert(hasPGValueWriter!U || hasPGTextWriter!U || hasPGBinaryWriter!U,
-        U.stringof ~ " declares pgOid but no writer: add toPGText, toPGBinary " ~
+        U.stringof ~ " declares pgType but no writer: add toPGText, toPGBinary " ~
         "or both.");
 }
 
@@ -536,13 +554,13 @@ unittest {
 
 
 /** The oid to declare for T when there is no value to ask (a SQL NULL, an
-  * empty array). A custom type reports its pgOid, or GUESS, rather than having
+  * empty array). A custom type reports its pgType, or GUESS, rather than having
   * a writer called on T.init, which need not be a valid value.
   **/
 package(peque) PGType _declaredPGType(T)() {
     alias U = Unqual!T;
-    static if (hasPGOid!U)
-        return U.pgOid;
+    static if (hasPGType!U)
+        return U.pgType;
     else static if (_declaresWriterHook!U)
         return PGType.GUESS;
     else
