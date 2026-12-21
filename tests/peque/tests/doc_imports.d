@@ -45,6 +45,9 @@ unittest {
         "core must recognise a @many2one field as a column");
     static assert(!hasMany2OneUDA!(__traits(getMember, DocOrder, "title")));
 
+    // So is Bytea, which a model field of bytea type needs.
+    static assert(__traits(compiles, Bytea.init));
+
     // The exception tree is reachable too.
     static assert(__traits(compiles, { try {} catch (QueryError e) {} }));
     static assert(__traits(compiles, { try {} catch (IntegrityError e) {} }));

@@ -15,6 +15,7 @@
   *  float                  → REAL
   *  double                 → DOUBLE PRECISION
   *  string                 → TEXT
+  *  custom type with pgType → that type, as PostgreSQL spells it (Bytea → bytea)
   *  Nullable!T             → PG type of T, without NOT NULL
   *
   * Override the default for a specific field with @pgType("..."):
@@ -96,6 +97,8 @@ private import std.typecons: Nullable;
 private import std.json: JSONValue;
 private import std.datetime: SysTime, DateTime, Date;
 private import std.uuid: UUID;
+private import peque.converter: hasPGType;
+private import peque.pg_type: PGType, getPgTypeInfo;
 
 private import peque.model:
     model, field, primaryKey, pgType,
@@ -114,6 +117,16 @@ private import peque.orm.registry: Bind;
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+// A custom type's pgType, as a column type; empty without one, and for GUESS or
+// an array oid, which name no base type. Spelt by sql_name, not the enum's
+// name: unquoted, CHAR and BIT are character(1) and bit(1).
+private template _pgTypeColumnType(T) {
+    static if (hasPGType!T && getPgTypeInfo(T.pgType).array_type != PGType.GUESS)
+        enum string _pgTypeColumnType = getPgTypeInfo(T.pgType).sql_name;
+    else
+        enum string _pgTypeColumnType = "";
+}
 
 // Map a D type to its default PostgreSQL base type string.
 // Unwraps Nullable!T automatically.
@@ -145,6 +158,8 @@ private string _pgBaseType(T)() {
         return "TIMESTAMP";
     else static if (is(T == Date))
         return "DATE";
+    else static if (_pgTypeColumnType!T.length)
+        return _pgTypeColumnType!T;
     else
         static assert(false,
             "No default PostgreSQL type for D type `" ~ T.stringof ~

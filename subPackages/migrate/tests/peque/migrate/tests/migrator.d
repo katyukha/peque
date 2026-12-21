@@ -5,6 +5,7 @@
   *  - migrate() is idempotent (second call is a no-op)
   *  - status() returns correct applied/pending information
   *  - status() after partial apply shows correct mixed state
+  *  - status() only reads: it creates no version table and needs no CREATE
   *  - rollback(n) rolls back the last n applied migrations
   *  - rollback(n > 1) rolls back multiple migrations in reverse order
   *  - rollback() when nothing is applied is a no-op
@@ -192,6 +193,40 @@ unittest {
     assert(!st[1].applied);
     assert(st[0].appliedAt != "");
     assert(st[1].appliedAt == "");
+}
+
+
+// ---------------------------------------------------------------------------
+// status() only reads: it creates no version table and needs no CREATE
+// ---------------------------------------------------------------------------
+
+unittest {
+    auto c = makeConn();
+    // A schema of its own, alone on the search path, keeps the version table
+    // the other tests share in `public` out of sight.
+    c.exec(`DROP SCHEMA IF EXISTS mig_status_ro CASCADE`);
+    c.exec(`CREATE SCHEMA mig_status_ro`);
+    scope(exit) c.exec(`DROP SCHEMA IF EXISTS mig_status_ro CASCADE`);
+    c.exec(`SET search_path TO mig_status_ro`);
+
+    bool versionTableExists() {
+        auto r = c.exec(`SELECT to_regclass('__peque_migrations') IS NOT NULL`);
+        return r[0][0].get!bool;
+    }
+
+    // Never migrated: everything is pending, and nothing is created.
+    auto fresh = Migrator!(TestMigs)(&c, "mig_status_ro").status();
+    assert(fresh.length == 2);
+    assert(!fresh[0].applied && !fresh[1].applied);
+    assert(!versionTableExists(), "status() must not create the version table");
+
+    // Migrated, then read without CREATE on the schema, as a read-only role
+    // would. The owner may revoke its own privilege.
+    Migrator!(MigrationList!(M1_CreateFoo))(&c, "mig_status_ro").migrate();
+    c.exec(`REVOKE CREATE ON SCHEMA mig_status_ro FROM CURRENT_USER`);
+    auto st = Migrator!(TestMigs)(&c, "mig_status_ro").status();
+    assert( st[0].applied);
+    assert(!st[1].applied);
 }
 
 

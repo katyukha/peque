@@ -376,6 +376,25 @@ unittest {
 
 
 // ===========================================================================
+// set on a Connection: whole or not at all
+// ===========================================================================
+
+// A CHECK rejects black, so linking it fails: the unlinking that the same call
+// asked for must not stay applied.
+unittest {
+    import std.conv: to;
+
+    auto f = fixture();
+    auto la = f.docs.links!"tags"(f.a.id);
+    la.add([f.red, f.green]);
+    f.c.exec(`ALTER TABLE mw_doc_tag ADD CHECK (tag_id <> ` ~ f.black.to!string ~ `)`);
+
+    assertThrown!QueryServerError(la.set([f.blue, f.black]));
+    assert(linksOf(f.c, f.a.id) == sorted([f.red, f.green]), "set applied in part");
+}
+
+
+// ===========================================================================
 // Model form: inferred keys, self-reference with named keys, prefetch
 // ===========================================================================
 

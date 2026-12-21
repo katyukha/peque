@@ -48,6 +48,7 @@ these subpackages with the scrutiny you would give any young dependency.
 | `float`, `double` | `real`, `double precision` (incl. `NaN`, `Infinity`, `-Infinity`) |
 | `bool` | `boolean` |
 | `UUID` | `uuid` |
+| `Bytea` | `bytea`, see [Binary data](#binary-data-bytea) |
 | `Date` | `date` |
 | `DateTime` | `timestamp` |
 | `SysTime` | `timestamptz` |
@@ -58,23 +59,25 @@ these subpackages with the scrutiny you would give any young dependency.
 ### Custom types
 
 A type peque does not know, such as an extension type like PostGIS `geometry`
-or an application's own value type, plugs in by declaring two methods:
+or an application's own value type, plugs in by declaring how it is written
+and read:
 
 ```d
-import std.conv        : to;
-import peque.converter : PGValue;
-import peque.pg_type   : PGType;
+import std.conv      : to;
+import peque.pg_type : PGType;
 
 struct Money {
     private long cents;
     this(long c) { cents = c; }
 
-    static Money fromPGText(scope const(char)[] text, PGType oid) {
-        return Money(text.to!long);
+    enum pgType = PGType.INT8;
+
+    string toPGText() const {
+        return cents.to!string;
     }
 
-    PGValue toPGValue() const {
-        return PGValue.fromText(PGType.GUESS, cents.to!string);
+    static Money fromPGText(scope const(char)[] text, PGType oid) {
+        return Money(text.to!long);
     }
 }
 ```
@@ -83,11 +86,36 @@ struct Money {
 fields, hydration, `select!DTO` and QuerySet predicates, and also as
 `Nullable!Money` and `Money[]`.
 
-`PGType.GUESS` (oid 0) lets PostgreSQL infer the type from context, which is
-right for `INSERT INTO t (geom) VALUES ($1)`. An extension type's oid is
-assigned at `CREATE EXTENSION` time, so it is not a compile-time constant;
-where inference is not enough, such as `ST_Distance($1, $2)`, return an oid
-resolved at runtime or cast in the SQL (`$1::geometry`).
+Writing:
+
+- **`toPGText`** returns the value's text form; `string`, `char[]` or
+  `const(char)[]` will do. peque adds the terminator libpq needs, and refuses
+  a NUL inside the text, where libpq would cut the value.
+- **`toPGBinary`**, optional, returns the bytes of the type's binary
+  representation, as `const(ubyte)[]`, or as `immutable(ubyte)[]`, which is
+  sent without a copy. A parameter of such a type is sent in binary, and the
+  type must declare `pgType`: PostgreSQL decodes binary by the parameter's
+  type, so untyped bytes would be read as whatever type the query implies. An
+  array parameter is sent as text, so an array of a type without `toPGText`
+  does not compile.
+- **`pgType`** names the PostgreSQL type at compile time: a built-in type, a
+  member of `PGType` other than `GUESS`. It types every value, also a NULL
+  `Nullable!Money` and an empty `Money[]`, and in `peque:orm` it is the column
+  type of a `Money` field, which the field's own `@pgType("...")` overrides.
+  Without it, values go out as `PGType.GUESS` (oid 0)
+  and PostgreSQL infers the type from the query, which is right for
+  `INSERT INTO t (geom) VALUES ($1)`. An extension type relies on that, since
+  its oid is assigned at `CREATE EXTENSION` time and differs between
+  databases; where inference is not enough, such as `ST_Distance($1, $2)`, cast
+  in the SQL (`$1::geometry`).
+- **`PGValue toPGValue() const`** builds the parameter itself, for full
+  control such as an oid resolved at runtime. It cannot be combined with
+  `toPGText` or `toPGBinary`. A text value is `PGValue.fromText(oid, text)`, a
+  binary one `PGValue(oid, PGFormat.BINARY, bytes)` with no terminator
+  (`PGValue` is in `peque.converter`, `PGFormat` in `peque.pg_format`). An
+  array of a type whose `toPGValue` returns binary throws `ConversionError`.
+
+Reading:
 
 - **The parameter says who owns the text.** With `scope const(char)[]`, as
   above, the reader borrows libpq's result buffer for the call: it parses the
@@ -97,8 +125,40 @@ resolved at runtime or cast in the SQL (`$1::geometry`).
   gets the copy too.
 - **`oid` is `PGType.GUESS` for array elements**, so a reader cannot tell types
   apart by oid inside an array.
-- **Attributes are inferred.** `@safe` hooks give a `@safe` conversion, also
-  through `Nullable!T` and `T[]`; peque neither requires nor vouches for it.
+- **Results are always read as text**, so a type with `toPGBinary` still reads
+  with `fromPGText`.
+
+**Attributes are inferred.** `@safe` hooks give a `@safe` conversion, also
+through `Nullable!T` and `T[]`; peque neither requires nor vouches for it.
+
+### Binary data (`bytea`)
+
+`Bytea` holds the bytes of a `bytea` column in its `bytes` field, an
+`immutable(ubyte)[]`:
+
+```d
+import std.base64 : Base64;
+
+auto avatar = Bytea(Base64.decode(encoded));   // keeps a copy of the bytes
+conn.execParams("UPDATE res_partner SET avatar = $1 WHERE id = $2", avatar, id);
+
+const(ubyte)[] bytes = conn.execParams(
+    "SELECT avatar FROM res_partner WHERE id = $1", id)[0][0].get!Bytea.bytes;
+```
+
+- **Use `Bytea`, not `ubyte[]`.** `ubyte[]` converts like any other integer
+  array, to `smallint[]`, and a model field declared `ubyte[]` gets a
+  `SMALLINT[]` column.
+- **It is an ordinary custom type**: `toPGBinary` sends a parameter in binary,
+  the bytes as they are, so no byte needs escaping; `toPGText` writes an array
+  element in bytea's hex form; `pgType` is `PGType.BYTEA`.
+- **It is read from bytea's hex text form**, which the server sends while
+  `bytea_output` is `hex`, the default. Under `escape`, reading throws
+  `ConversionError`.
+- **Empty is not NULL.** `Bytea(null)` is an empty bytea; a nullable column is
+  `Nullable!Bytea`.
+- **Arrays work both ways.** In the ORM, a `Bytea` field maps to `BYTEA`; a
+  `Bytea[]` field needs `@pgType("BYTEA[]")`, as other arrays do.
 
 ### Time zones
 
@@ -306,7 +366,9 @@ server parses and plans it once.
 ## Transactions
 
 `Connection.transaction()` runs a delegate inside a `BEGIN`/`COMMIT` block.
-On exception the transaction is always rolled back. The delegate receives a
+On exception the transaction is always rolled back. If the connection was lost,
+the server has already rolled it back, so peque sends nothing and you get the
+error that reported the loss. The delegate receives a
 `ref Transaction` handle that exposes `exec`, `execParams`, and `escapeString`
 but intentionally hides `commit()` and `rollback()` — making accidental early
 termination of the transaction a **compile-time error** rather than a silent
@@ -363,6 +425,34 @@ c.transaction((ref tx) {
     // date is still in the transaction and will be committed
 });
 ```
+
+### Units of work in generic code
+
+`Transaction` also has `transaction()`, which creates a savepoint. A function
+generic over the query context can then make its work atomic whatever it is
+given: on a `Connection` it runs its own transaction, inside a caller's
+transaction it nests as a savepoint, and a failure undoes only its own
+statements.
+
+```d
+void transfer(Ctx)(ref Ctx ctx, string from, string to, int qty)
+if (isQueryContext!Ctx && hasTransaction!Ctx) {
+    ctx.transaction((ref tx) {
+        tx.execParams("UPDATE items SET qty = qty - $2 WHERE name = $1", from, qty);
+        tx.execParams("UPDATE items SET qty = qty + $2 WHERE name = $1", to, qty);
+    });
+}
+
+transfer(c, "apple", "cherry", 2);       // its own transaction
+
+c.transaction((ref tx) {
+    transfer(tx, "apple", "cherry", 2);  // a savepoint in this transaction
+});
+```
+
+`hasTransaction` is optional: a wrapper that only forwards queries still
+satisfies `isQueryContext`. The `Transaction` version takes no isolation level,
+because a savepoint runs at the level of the transaction around it.
 
 ### Isolation levels
 
@@ -1042,10 +1132,10 @@ The rules:
 
 `add`, `remove` and `clear` are one statement each, idempotent, and safe under
 concurrency: two callers racing on one parent end with every link both asked
-for, none twice. `set` is two statements — unlink what `ids` lacks, then link what it
-adds — so it is atomic only inside a transaction, and two concurrent `set`s on
-one parent can leave a mix of both lists (never a duplicate or a dangling
-link). A caller who needs more runs it under `IsolationLevel.serializable` and
+for, none twice. `set` is one statement too — it unlinks what `ids` lacks and
+links what it adds — so it applies whole or not at all, in a transaction or
+not. Two concurrent `set`s on one parent can still leave a mix of both lists
+(never a duplicate or a dangling link). A caller who needs more runs it under `IsolationLevel.serializable` and
 retries on `isRetriable()`.
 
 #### The junction table
@@ -1363,6 +1453,10 @@ m.rollback(1);        // roll back the last applied migration (requires down())
 m.status();           // returns MigrationStatus[] with applied / pending info
 ```
 
+`status()` only reads: it takes no lock and never creates the version table, so
+a role that can merely read `__peque_migrations` may call it, for example from a
+health check.
+
 ### Integration with `peque:orm`
 
 The first migration can reuse `schemaSQL` to create all ORM-managed tables:
@@ -1649,22 +1743,40 @@ Retry-ability cuts across SQLSTATE classes, so it is a predicate rather than a
 branch of the tree:
 
 ```d
-foreach (attempt; 0 .. 3) {
+import core.thread: Thread;
+import core.time: msecs;
+import std.random: uniform;
+
+enum attempts = 3;
+foreach (attempt; 1 .. attempts + 1) {
     try {
-        conn.transaction!(OnSuccess.commit, IsolationLevel.serializable)((ref tx) { … });
+        // Borrow inside the loop: the pool replaces a connection whose borrow
+        // threw, so every attempt runs on a working one.
+        pool.borrow((ref Connection conn) {
+            conn.transaction!(OnSuccess.commit, IsolationLevel.serializable)((ref tx) { … });
+        });
         break;
     } catch (QueryServerError e) {
-        if (!e.isRetriable() || attempt == 2) throw e;
+        if (!e.isRetriable() || attempt == attempts) throw e;
     } catch (ConnectionError e) {
-        // The link is gone, so this needs a fresh connection rather than a
-        // replay on the same one — take one from the pool before retrying.
-        if (attempt == 2) throw e;
+        if (attempt == attempts) throw e;
     }
+    // Transactions that collided once collide again if they retry together,
+    // so wait a random time whose bound doubles with each attempt. Under
+    // vibe.d use vibe.core.core.sleep: Thread.sleep blocks every fiber.
+    Thread.sleep(uniform(0, 10 << attempt).msecs);
 }
 ```
 
 `ConnectionError` is a sibling of `QueryError`, not a subclass, so a loop that
 catches only `QueryServerError` will not see a dropped connection.
+
+A retry runs the whole delegate again, so anything it does outside the
+database, such as sending an email or calling another service, happens again
+too; making that safe is up to the caller. A connection lost during `COMMIT`
+is the same problem inside the database: the transaction may have committed
+before the link dropped, so retrying a `ConnectionError` is safe only for work
+that is safe to apply twice.
 
 `isRetriable()` covers serialization failures, deadlocks and lock timeouts,
 which can be retried on the same connection, plus connection-class failures,

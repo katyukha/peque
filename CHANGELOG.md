@@ -6,6 +6,70 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`Bytea`** for `bytea` columns: sent as a binary parameter and read from the
+  hex text form, also as `Nullable!Bytea`, in arrays and as an ORM model field
+  (`BYTEA`). `ubyte[]` still converts to `smallint[]`.
+- **Typed custom-type hooks**: `toPGText`, `toPGBinary` and `enum pgType`.
+  Peque picks the format (binary for a scalar when the type has `toPGBinary`,
+  `toPGText` in an array), quotes array elements, and uses `pgType` to type
+  NULL values, empty arrays and the ORM column. `pgType` names a built-in type
+  and is required with `toPGBinary`, so binary bytes are never decoded as a
+  type the server inferred. `toPGValue` still works; a type declares one
+  protocol or the other. Misdeclared hooks are compile errors.
+- **`PGTypeInfo.name` and `PGTypeInfo.sql_name`** (`peque.pg_type`): a type's
+  `PGType` member name, and its name as PostgreSQL spells it in SQL, such as
+  `timestamp with time zone` or `"char"`, for DDL.
+- **`Transaction.transaction()`**: code generic over the query context opens a
+  unit of work the same way on a `Connection` (a transaction) and on a
+  `Transaction` (a savepoint). `hasTransaction!Ctx` tells whether a context
+  offers it.
+
+### Changed
+
+- **`toPGText`, `toPGBinary` and `pgType` are hook names** (breaking). A type
+  that declares `toPGValue` and a method with one of these names no longer
+  compiles. If `toPGValue` only wraps `toPGText`, delete it; otherwise rename
+  the method. A `pgType` member must be a `PGType` member known at compile
+  time, other than `GUESS`.
+- **`Links.set` applies whole or not at all, in a transaction or not**
+  (`peque:orm`). It ran two statements, so outside a transaction a failure
+  between them could leave links removed but the new ones missing. It is now
+  one statement.
+
+### Fixed
+
+- **`Migrator.status()` failed for a role without CREATE on the schema**
+  (`peque:migrate`), even once the version table existed: it ran
+  `CREATE TABLE IF NOT EXISTS`, which PostgreSQL checks against that privilege.
+  It now only reads: it takes no lock, creates nothing, and reports every
+  migration as pending when the table does not exist yet.
+- **A lost connection inside `transaction()` or `savepoint()` hid the error
+  that reported it.** The failure cleanup sent `ROLLBACK` on the dead
+  connection, and its "no connection to the server" error replaced the
+  original. The cleanup now sends nothing when the connection is lost: the
+  server has already rolled the transaction back.
+- **A query larger than the socket's send buffer crashed or hung under
+  vibe.d** (`peque:vibe`, with `makeVibePool` or a non-blocking connection).
+  vibe-core cannot wait for a socket to become writable: the wait failed an
+  assertion in debug builds and never returned in release builds.
+  `VibeWaitStrategy` now polls the socket until it can send, letting other
+  fibers run in between.
+- **Running out of file descriptors during a query under vibe.d crashed the
+  process** (`peque:vibe`). The wait now throws `ConnectionError`.
+- **The duplicate of libpq's socket that `VibeWaitStrategy` holds during a wait
+  is close-on-exec**, like libpq's socket (`peque:vibe`).
+- **A binary parameter from a custom `toPGValue` is sent as exactly its bytes.**
+  `PGValue` required a NUL terminator for every format and sent it as data, and
+  an empty binary value could not be sent. The terminator is now for text
+  values only. An array of such a type throws `ConversionError`: array
+  parameters are text.
+- **An array parameter with a NULL element failed with a range error**, such as
+  `[Nullable!int(1), Nullable!int.init]`. The element is now sent as NULL.
+- **`PGValue.fromText` refuses text containing a NUL character** with
+  `ConversionError`. libpq would have cut the value at it.
+
 ---
 
 ## [0.4.0] - 2026-11-06

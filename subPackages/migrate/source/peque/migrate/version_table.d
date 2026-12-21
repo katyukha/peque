@@ -23,6 +23,17 @@ void ensureVersionTable(ref Connection conn) {
     `);
 }
 
+/** Whether the version table exists where the session's search_path finds it.
+  *
+  * A catalog read, so it needs no privilege on the schema. Unlike
+  * `ensureVersionTable`: PostgreSQL checks CREATE on the schema even when the
+  * table already exists and IF NOT EXISTS would skip it.
+  **/
+bool versionTableExists(ref Connection conn) {
+    auto r = conn.exec(`SELECT to_regclass('__peque_migrations') IS NOT NULL`);
+    return r[0][0].get!bool;
+}
+
 AppliedMigration[] loadApplied(ref Connection conn, string namespace) {
     auto result = conn.execParams(
         `SELECT version, description, applied_at::text, checksum

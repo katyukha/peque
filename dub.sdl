@@ -6,7 +6,7 @@ description "PostgreSQL client for D: a lightweight libpq binding, with an optio
 homepage "https://github.com/katyukha/peque"
 authors "Dmytro Katyukha"
 copyright "Copyright © 2023, Dmytro Katyukha"
-license "MPL-2"
+license "MPL-2.0"
 target "library"
 
 // DMD before 2.113 miscompiles a function that returns a struct through the
