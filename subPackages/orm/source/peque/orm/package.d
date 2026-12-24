@@ -12,6 +12,7 @@
   *  - MergeRegistries!(Regs...)— combine multiple registries
   *  - modelDDL!M()             — CREATE TABLE SQL for one model
   *  - schemaSQL!Reg()          — CREATE TABLE SQL for every model in a registry
+  *  - addColumnSQL!(M, "f")()  — ADD COLUMN SQL for one field of an existing table
   *
   * peque:orm intentionally does not provide an "Environment" or request-context
   * abstraction — that is an application-level concern.  Applications compose
@@ -76,7 +77,7 @@ public import peque.model;
 public import peque.exception;
 
 public import peque.orm.repository: isModel, CRUDMixin, Repository;
-public import peque.orm.conflict: OnConflict, Target,
+public import peque.orm.conflict: OnConflict, Target, GetOrCreateResult,
     TargetNone, TargetColumns, TargetConstraint;
 public import peque.orm.sql:
     buildSelectList, buildInsertColList, buildInsertPlaceholders,
@@ -84,7 +85,7 @@ public import peque.orm.sql:
     ormTableName, ormColumnName, ormPkColName, ormPkFieldName, countNonPkFields;
 public import peque.orm.registry:
     ModelRepo, Bind, Registry, RegistryRepoFor, MergeRegistries;
-public import peque.orm.schema: modelDDL, schemaSQL;
+public import peque.orm.schema: modelDDL, schemaSQL, addColumnSQL;
 public import peque.orm.queryset: QuerySet, GroupedQuerySet;
 public import peque.orm.predicate: Predicate, SerializedPred, serializePredicate;
 public import peque.orm.field: FieldBuilder, PathBuilder, AggBuilder, isAggBuilder,

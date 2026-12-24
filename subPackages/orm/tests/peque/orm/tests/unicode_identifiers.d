@@ -75,9 +75,11 @@ unittest {
     c.exec(`DROP TABLE IF EXISTS "ui_місто"; DROP TABLE IF EXISTS "ui_країна";`);
     enum ddl = schemaSQL!UiReg();
     // Two indexed Cyrillic columns must get two different index names, or the
-    // second CREATE INDEX IF NOT EXISTS silently creates nothing.
-    assert(ddl.count("CREATE INDEX IF NOT EXISTS") == 2, ddl);
+    // second CREATE INDEX IF NOT EXISTS silently creates nothing. The third is
+    // the foreign key's.
+    assert(ddl.count("CREATE INDEX IF NOT EXISTS") == 3, ddl);
     assert(ddl.canFind("idx_ui_країна_назва") && ddl.canFind("idx_ui_країна_код"), ddl);
+    assert(ddl.canFind(`idx_ui_місто_країна_id ON "ui_місто" ("країна_id");`), ddl);
     c.exec(ddl);
     assert(c.exec(`SELECT count(*) FROM pg_indexes WHERE tablename = 'ui_країна' AND indexname LIKE 'idx_%'`)
             .getValue!long(0, 0) == 2, "both indexes exist on the server");

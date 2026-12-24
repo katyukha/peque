@@ -289,7 +289,10 @@ Field and relation-path references are checked as early as their form allows:
 
 `modelDDL` builds DDL for one model. `schemaSQL` builds DDL for a registry.
 Schema generation emits tables, primary and foreign keys, nullability, defaults,
-constraints and indexes from the model declarations.
+constraints and indexes from the model declarations, and an index on each
+foreign-key column that no declared non-partial btree index leads.
+`addColumnSQL` emits one column for an existing table, from the same column
+definition `CREATE TABLE` uses.
 
 Generated DDL and runtime CRUD must use the same identifier and column-name
 rules. A divergence between DDL, query serialization and hydration is a defect.

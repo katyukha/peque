@@ -552,6 +552,16 @@ Index name convention (all checked against PostgreSQL's 63-byte limit at compile
 | `@indexTogether` | `idx_` | btree |
 | `@uniqueIndexTogether` | `uniq_` | btree |
 
+A `@many2one` column gets a btree index as well, named as `@index` would name
+it (`idx_{table}_{column}`), unless an index already serves it: the primary
+key, `@unique`, `@index`, `@uniqueIndex`, or the first column of
+`@uniqueTogether`, `@indexTogether` or `@uniqueIndexTogether`. A partial, hash,
+GIN or GiST index does not count. PostgreSQL indexes only the referenced side
+of a foreign key, so without one, deleting a parent row and `prefetch!` both
+scan the whole child table. A partial `@index(where:)` on such a column needs
+its own `name:`, since the default index takes the derived one; a derived name
+over 63 bytes is a compile error, answered the same way.
+
 ### Which name goes where
 
 **Anywhere peque names a model member, it takes the D field name** — `where!`,
@@ -708,6 +718,25 @@ alias AppReg = Registry!(Bind!(Partner, ModelRepo!Partner));
 conn.exec(schemaSQL!AppReg());
 ```
 
+Its `CREATE TABLE` and `CREATE INDEX` statements are `IF NOT EXISTS`, so
+re-running `schemaSQL` creates what is missing, such as a new table or a new
+index, and leaves the rest alone. It cannot add a column to a table that
+already exists; `addColumnSQL` emits that one column, with the definition
+`modelDDL` uses:
+
+```d
+// A migration adding Partner.email to a table created without it:
+conn.exec(addColumnSQL!(Partner, "email")());  // ALTER TABLE … ADD COLUMN IF NOT EXISTS
+conn.exec(schemaSQL!AppReg());                  // then its indexes
+```
+
+It takes the D field name. Inline `UNIQUE`, `CHECK` and `REFERENCES` get the
+names PostgreSQL gives them in `CREATE TABLE`, so a database upgraded this way
+and one created fresh agree. A `NOT NULL` column without `@pgDefault` fails on
+a table that already has rows (SQLSTATE 23502). `IF NOT EXISTS` keeps a column
+of that name whatever its definition. Since the SQL comes from the current
+model, a migration naming a field that is later removed stops compiling.
+
 `Bind!(M, RepoTpl)` associates a model with a repository *template* — one taking
 a single query-context parameter. `ModelRepo!M` is the ready-made one for models
 needing no custom methods; write your own where they do:
@@ -802,8 +831,10 @@ borrowed pointer to the QuerySet it returns, so the same limit applies there.
 ```d
 auto repo = Repository!(Partner, Connection)(&conn);
 
-// Insert — returns the row with server-assigned id
-auto p = repo.insert(Partner(0, "Acme Corp", "info@acme.com", true));
+// Insert — returns the row with server-assigned id. It takes a variable, by
+// ref: applyDefaults() (see Column defaults) may change it.
+auto acme = Partner(0, "Acme Corp", "info@acme.com", true);
+auto p = repo.insert(acme);
 
 // Fetch by primary key — returns Nullable!Partner
 auto found = repo.findById(p.id);
@@ -842,13 +873,27 @@ Nullable!Partner ins2 = repo.insert!(OnConflict.doNothing,
 // The long spelling of upsert, when you want to name the target explicitly.
 Partner up = repo.insert!(OnConflict.doUpdate, Target.columns!("email"))(p);
 
+// The row with this email, inserted when there is none. got.record is the
+// stored row: when got.created is false, its values rather than p's.
+GetOrCreateResult!Partner got = repo.getOrCreate!(Target.columns!("email"))(p);
+
 ```
+
+`getOrCreate` is `INSERT … ON CONFLICT DO NOTHING` followed, on a conflict, by
+a read of the existing row by the target fields, so a concurrent insert of
+the same key cannot make it fail. It takes `Target.columns!` only, since the
+read needs the columns. A NULL key field is matched with `IS NULL`, which is
+what conflicts under a `NULLS NOT DISTINCT` index. When the read finds nothing,
+it throws `QueryClientError`: either the row was deleted between the two
+statements, and calling again creates it, or a row-level security policy hides
+it from this role.
 
 `Target.columns!` takes **D field names**, like `upsert!` and `where!`.
 
 A `@uniqueIndex(where: …)` creates a *partial* unique index, which PostgreSQL
 can only infer when the statement repeats the index predicate. peque emits it
-for you, so both spellings work against one:
+for you in every conflict form, `upsert!`, `insert!(OnConflict…)` and
+`getOrCreate`, whose read of the existing row carries it too:
 
 ```d
 @field @uniqueIndex(where: "NOT deleted") string slug;
@@ -896,6 +941,12 @@ bool any = repo.query().where!"active"(true).exists();
 auto first = repo.query().where!"name"("Acme Ltd").first();
 // When nothing else orders the query, first() falls back to ORDER BY <pk> so
 // the answer is stable. Use .limit(1).all() if you genuinely do not care.
+
+// One row per email: DISTINCT ON. The ORDER BY must start with the same
+// fields, and the terms after them pick the row kept, here the newest. Without
+// such an ORDER BY it is refused with QueryClientError: PostgreSQL would keep
+// an arbitrary row. delete_()/update() refuse distinctOn! too.
+auto newest = repo.query().distinctOn!"email".orderBy!("email", "-id").all();
 
 // Delete matching rows — returns count deleted.
 // delete_()/update() affect exactly the rows all() would return, including

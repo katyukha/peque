@@ -3,6 +3,8 @@
   * Provides:
   *  - modelDDL!M()    — CREATE TABLE IF NOT EXISTS SQL for one model
   *  - schemaSQL!Reg() — CREATE TABLE SQL for every model in a Registry
+  *  - addColumnSQL!(M, "field")() — ALTER TABLE … ADD COLUMN IF NOT EXISTS for
+  *    one field, for a migration adding it to an existing table
   *
   * All functions are pure CTFE — call them in `enum` context or pass the result
   * to Connection.exec() at startup for zero-boilerplate schema bootstrap.
@@ -35,6 +37,12 @@
   * @many2one!(Partner, OnDelete.setNull) Nullable!int editorId;
   * // → INTEGER REFERENCES res_partner(id) ON DELETE SET NULL
   * ---
+  *
+  * PostgreSQL indexes only the referenced side, so each FK column also gets
+  * `CREATE INDEX IF NOT EXISTS idx_{table}_{col}`, the name @index would give,
+  * unless a non-partial btree index already leads with it: the primary key,
+  * @unique, @index, @uniqueIndex, or the first column of a model-level
+  * unique or index list.
   *
   * Column constraints:
   * ---
@@ -585,18 +593,67 @@ private template _isFieldIndexUDA(alias uda) {
         _m!index || _m!uniqueIndex || _m!ginIndex || _m!gistIndex || _m!hashIndex;
 }
 
+/* The columns that lead a non-partial btree index or key on M: the primary
+ * key, @unique, @index and @uniqueIndex without where:, and the first column
+ * of @uniqueTogether and of @indexTogether / @uniqueIndexTogether without
+ * where:. Such an index serves any lookup by its leading column. A partial
+ * index serves only rows matching its predicate, and hash, GIN and GiST serve
+ * other operators or need extensions for plain integers, so none of those
+ * counts.
+ */
+private template _btreeLeadCols(M) {
+    private static string[] _collect() {
+        string[] r;
+        static foreach (memberName; FieldNameTuple!M) {{
+            alias F = __traits(getMember, M, memberName);
+            static if (_isColField!F) {
+                enum col = _colName!(F, memberName);
+                static if (hasUDA!(F, primaryKey) || hasUDA!(F, unique))
+                    r ~= col;
+                static foreach (uda; __traits(getAttributes, F)) {{
+                    static if (is(uda == index) || is(uda == uniqueIndex))
+                        r ~= col;
+                    else static if (is(typeof(uda) == index) || is(typeof(uda) == uniqueIndex)) {
+                        if (!uda.where.length) r ~= col;
+                    }
+                }}
+            }
+        }}
+        static foreach (uda; __traits(getAttributes, M)) {{
+            static if (is(uda) && __traits(compiles, TemplateOf!uda) &&
+                       (__traits(isSame, TemplateOf!uda, uniqueTogether) ||
+                        __traits(isSame, TemplateOf!uda, indexTogether) ||
+                        __traits(isSame, TemplateOf!uda, uniqueIndexTogether))) {
+                r ~= _resolveUdaCols!(M, "@" ~ __traits(identifier, TemplateOf!uda),
+                                      uda.fields)[0];
+            } else static if (!is(uda) && __traits(compiles, TemplateOf!(typeof(uda))) &&
+                              (__traits(isSame, TemplateOf!(typeof(uda)), indexTogether) ||
+                               __traits(isSame, TemplateOf!(typeof(uda)), uniqueIndexTogether))) {
+                if (!uda.where.length)
+                    r ~= _resolveUdaCols!(M,
+                        "@" ~ __traits(identifier, TemplateOf!(typeof(uda))), uda.fields)[0];
+            }
+        }}
+        return r;
+    }
+    enum string[] _btreeLeadCols = _collect();
+}
+
 // Build all CREATE INDEX statements for model M.
 // Handles field-level: @index, @uniqueIndex, @ginIndex, @gistIndex, @hashIndex
 //          model-level: @indexTogether, @uniqueIndexTogether
+//          and the default index on each @many2one column no index leads with.
 // All support an optional WHERE clause for partial indexes and an explicit
 // name: to disambiguate. Names are collected as they are generated so that
 // collisions become a compile-time error instead of a silently skipped index
 // (every statement carries IF NOT EXISTS, so a duplicate name is a no-op).
 private string _buildIndexSQL(M)() {
+    import std.algorithm.searching: canFind;
     import std.exception: enforce;
 
     string   result;
     string[] names;
+    string[] fkNames;    // the default foreign-key indexes, for the message
     enum table = ormTableNameRaw!M;
 
     // Field-level: for each UDA on a column field, try each known index type.
@@ -646,14 +703,44 @@ private string _buildIndexSQL(M)() {
         names  ~= _n;
     }}
 
+    // Foreign keys. PostgreSQL indexes the referenced key, never the
+    // referencing column, so without one every lookup by the column — a
+    // prefetch! of the children, the check ON DELETE runs on this table —
+    // scans it. The default index is the one @index would make, so declaring
+    // @index and relying on the default produce the same database.
+    enum string[] _covered = _btreeLeadCols!M;
+    static foreach (memberName; FieldNameTuple!M) {{
+        alias F = __traits(getMember, M, memberName);
+        static if (hasMany2OneUDA!F && _isColField!F) {
+            enum col = _colName!(F, memberName);
+            static if (!_covered.canFind(col)) {
+                enum fkName = "idx_" ~ _identSlug(table) ~ "_" ~ _identSlug(col);
+                enforce(fkName.length <= PG_MAX_IDENT,
+                    "The index for the @many2one column " ~ M.stringof ~ "." ~
+                    memberName ~ " would be named \"" ~ fkName ~ "\", over " ~
+                    "PostgreSQL's 63-byte identifier limit. Declare it with a " ~
+                    "shorter name: @index(name: \"...\") on the field.");
+                result ~= _buildOneIndex(false, "btree", _sqlIdent(table),
+                                         _sqlIdent(col), "", fkName);
+                names   ~= fkName;
+                fkNames ~= fkName;
+            }
+        }
+    }}
+
     foreach (i, a; names) {
         if (!a.length) continue;
         foreach (b; names[i + 1 .. $])
-            enforce(a != b,
-                "Two indexes on " ~ M.stringof ~ " both generate the name \"" ~ a ~
-                "\". Every CREATE INDEX carries IF NOT EXISTS, so the second would " ~
-                "be silently skipped. Disambiguate with an explicit name:, e.g. " ~
-                "@index(where: \"...\", name: \"" ~ a ~ "_2\").");
+            enforce(a != b, fkNames.canFind(a)
+                ? "Two indexes on " ~ M.stringof ~ " both generate the name \"" ~ a ~
+                  "\": the index peque makes for a @many2one column, and a " ~
+                  "partial index on the same column, which does not serve every " ~
+                  "lookup by it. Name the partial one, e.g. " ~
+                  "@index(where: \"...\", name: \"" ~ a ~ "_2\")."
+                : "Two indexes on " ~ M.stringof ~ " both generate the name \"" ~ a ~
+                  "\". Every CREATE INDEX carries IF NOT EXISTS, so the second would " ~
+                  "be silently skipped. Disambiguate with an explicit name:, e.g. " ~
+                  "@index(where: \"...\", name: \"" ~ a ~ "_2\").");
     }
 
     return result;
@@ -706,6 +793,54 @@ string modelDDL(M)() {
         ddl ~= "\n" ~ indexSQL;
 
     return ddl;
+}
+
+
+/** `ALTER TABLE … ADD COLUMN IF NOT EXISTS` for one field of M, defined as
+  * modelDDL!M defines it.
+  *
+  * For a migration that adds a field to an existing table. Type, NOT NULL,
+  * DEFAULT, UNIQUE, CHECK and REFERENCES come from the field's UDAs, and the
+  * inline constraints get the names PostgreSQL gives them in CREATE TABLE, so
+  * a table upgraded this way and one created by modelDDL!M agree. Indexes are
+  * not included: run modelDDL!M or schemaSQL afterwards, which creates the
+  * missing ones and skips the rest.
+  *
+  * `fieldName` is the D field name. IF NOT EXISTS makes a re-run a no-op, and
+  * it also keeps an existing column whose definition differs from the field's;
+  * nothing here compares them.
+  *
+  * A NOT NULL column without @pgDefault cannot be added to a table that has
+  * rows: PostgreSQL refuses (SQLSTATE 23502), and the migration's transaction
+  * rolls back. Add the column as Nullable, fill it, then SET NOT NULL.
+  *
+  * ---
+  * tx.exec(addColumnSQL!(Partner, "phone")());
+  * tx.exec(modelDDL!Partner());        // its indexes
+  * ---
+  **/
+string addColumnSQL(M, string fieldName)() {
+    enum bool _isMember = () {
+        foreach (ci; _colInfos!M) if (ci.member == fieldName) return true;
+        return false;
+    }();
+    enum string _memberWithCol = () {
+        foreach (ci; _colInfos!M) if (ci.col == fieldName) return ci.member;
+        return "";
+    }();
+    static assert(_isMember,
+        "addColumnSQL!(" ~ M.stringof ~ ", \"" ~ fieldName ~ "\"): " ~ M.stringof ~
+        " has no column field '" ~ fieldName ~ "'." ~
+        (_memberWithCol.length
+            ? " Did you mean '" ~ _memberWithCol ~ "'? It takes the D field name, " ~
+              "not the column name."
+            : ""));
+    static assert(!_memberWithCol.length || _memberWithCol == fieldName,
+        "addColumnSQL!(" ~ M.stringof ~ ", \"" ~ fieldName ~ "\"): '" ~ fieldName ~
+        "' is both a D field and the column of field '" ~ _memberWithCol ~ "'. " ~
+        "Rename one of them — peque will not guess which you meant.");
+    return "ALTER TABLE " ~ ormTableName!M ~ " ADD COLUMN IF NOT EXISTS " ~
+           _buildColDef!(M, fieldName)() ~ ";";
 }
 
 

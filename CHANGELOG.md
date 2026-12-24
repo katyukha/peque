@@ -4,6 +4,43 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Added
+
+- **`getOrCreate!(Target.columns!(…))(rec)`** (`peque:orm`): the row with a
+  key, inserted when there is none, as `GetOrCreateResult!M` (`record`,
+  `created`). It runs `INSERT … ON CONFLICT DO NOTHING` and, on a conflict,
+  reads the existing row back by the target fields, with a partial unique
+  index's predicate and `IS NULL` for a NULL key. A read that finds nothing,
+  because the row was deleted in between or a row-level security policy hides
+  it, is a `QueryClientError`.
+- **`distinctOn!("field", …)`** (`peque:orm`): `SELECT DISTINCT ON (…)`. The
+  ORDER BY must start with those fields, so the row kept is the one it puts
+  first; a missing ORDER BY, or one that leaves a field out, is refused before
+  the round trip, since PostgreSQL would keep an arbitrary row. `count()` and
+  `exists()` honour it; `delete_()`, `update()`, `groupBy!` and `groupByRaw!`
+  refuse it.
+- **`addColumnSQL!(M, "field")()`** (`peque:orm`): `ALTER TABLE … ADD COLUMN
+  IF NOT EXISTS` with the column definition `modelDDL` uses, for a migration
+  that adds a field. Inline constraints get the names `CREATE TABLE` gives
+  them. Indexes are not included: re-run `modelDDL` or `schemaSQL` after it.
+
+### Changed
+
+- **`@many2one` columns are indexed** (`peque:orm`, breaking). `modelDDL` and
+  `schemaSQL` emit `CREATE INDEX IF NOT EXISTS idx_{table}_{column}` for a
+  foreign-key column that no non-partial btree index leads: the primary key,
+  `@unique`, `@index`, `@uniqueIndex`, or the first column of a model-level
+  unique or index list. PostgreSQL indexes only the referenced side, so
+  deleting a parent row, and `prefetch!`, scanned the whole child table.
+  Re-running `schemaSQL` on an existing database creates the missing indexes,
+  and building one blocks writes to its table. The name is the one `@index`
+  gives, so a column that already has `@index` gets no second index. Two cases
+  no longer compile: a derived name over 63 bytes, and a partial
+  `@index(where:)` on the column under the default name. Both are fixed with
+  `@index(name: "…")`.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added
