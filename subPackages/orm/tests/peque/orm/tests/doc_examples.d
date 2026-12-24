@@ -190,6 +190,10 @@ unittest {
     c.exec(`DROP TABLE IF EXISTS res_partner`);
     c.exec(schemaSQL!DocReg());
 
+    // --- README: "Registry and schema" (adding a column) ---
+    c.exec(addColumnSQL!(Partner, "email")());
+    c.exec(schemaSQL!DocReg());
+
     // --- README: "Repository CRUD" ---
     auto repo = Repository!(Partner, Connection)(&c);
 
@@ -212,7 +216,8 @@ unittest {
     auto count    = repo.query().where!"active"(true).count();
     auto anyLeft  = repo.query().exists();
     auto first    = repo.query().where!"name"("Acme Ltd").first();
-    assert(active.length == 1 && ordered.length == 1);
+    auto newest   = repo.query().distinctOn!"email".orderBy!("email", "-id").all();
+    assert(active.length == 1 && ordered.length == 1 && newest.length == 1);
     assert(count == 1 && anyLeft && !first.isNull);
 
     // --- README: "select!DTO" ---
@@ -239,6 +244,61 @@ unittest {
     repo.deleteById(saved.id);
     c.exec(`DROP TABLE IF EXISTS doc_partner_defaults`);
     c.exec(`DROP TABLE IF EXISTS res_partner`);
+}
+
+
+// --- README: "Repository CRUD" (the conflict forms) ------------------------
+//
+// They need the unique email the README's comment asks for, which its Partner
+// does not declare, so they run on a table of their own.
+
+@model("doc_unique_partner")
+struct UniquePartner {
+    @primaryKey    int    id;
+    @field         string name;
+    @field @unique string email;
+    @field         bool   active;
+}
+
+// The partial unique index example.
+@model("doc_slug_doc")
+struct SlugDoc {
+    @primaryKey                               int    id;
+    @field @uniqueIndex(where: "NOT deleted") string slug;
+    @field                                    bool   deleted;
+    @field                                    string title;
+}
+
+unittest {
+    auto c = makeConn();
+    c.exec(`DROP TABLE IF EXISTS doc_unique_partner`);
+    c.exec(modelDDL!UniquePartner());
+    auto repo = Repository!(UniquePartner, Connection)(&c);
+    auto acme = UniquePartner(0, "Acme Corp", "info@acme.com", true);
+    auto p = repo.insert(acme);
+
+    auto saved = repo.upsert(p);
+    auto saved2 = repo.upsert!"email"(p);
+
+    Nullable!UniquePartner ins = repo.insert!(OnConflict.doNothing)(p);
+    Nullable!UniquePartner ins2 = repo.insert!(OnConflict.doNothing,
+                                               Target.columns!("email"))(p);
+    assert(ins.isNull && ins2.isNull, "empty means already there");
+
+    UniquePartner up = repo.insert!(OnConflict.doUpdate, Target.columns!("email"))(p);
+
+    GetOrCreateResult!UniquePartner got = repo.getOrCreate!(Target.columns!("email"))(p);
+    assert(!got.created);
+    c.exec(`DROP TABLE IF EXISTS doc_unique_partner`);
+
+    // PostgreSQL refuses an ON CONFLICT target it cannot infer when planning
+    // the statement, so one call shows the predicate is there.
+    c.exec(`DROP TABLE IF EXISTS doc_slug_doc`);
+    c.exec(modelDDL!SlugDoc());
+    auto docs = Repository!(SlugDoc, Connection)(&c);
+    auto doc = SlugDoc(0, "intro", false, "Introduction");
+    docs.upsert!"slug"(doc);
+    c.exec(`DROP TABLE IF EXISTS doc_slug_doc`);
 }
 
 

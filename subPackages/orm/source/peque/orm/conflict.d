@@ -60,3 +60,14 @@ struct Target {
     /// Any conflict at all.
     alias none = TargetNone;
 }
+
+
+/** What `getOrCreate` found: the row, and whether this call inserted it.
+  *
+  * `record` is always the stored row, so when `created` is false it carries
+  * the existing row's values, not the ones passed in.
+  **/
+struct GetOrCreateResult(M) {
+    M record;
+    bool created;
+}

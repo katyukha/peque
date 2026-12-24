@@ -128,6 +128,13 @@ unittest {
     p.token = "t2"; p.userId = 1; p.slug = "a";
     assert(repo.upsert!"slug"(p).userId == 1);
 
+    // getOrCreate: its result type and its read-back, which carries the same
+    // partial index predicate.
+    ExtSession g;
+    g.token = "t3"; g.userId = 99; g.slug = "a";
+    auto got = repo.getOrCreate!(Target.columns!"slug")(g);
+    assert(!got.created && got.record.token == "t2");
+
     // QuerySet surface, including the expression and conflict-adjacent bits.
     assert(repo.query().where!"userId"(1).count() == 1);
     assert(repo.query().where(F!(ExtSession, "userId").lt(F!(ExtSession, "id"))).count() >= 0);

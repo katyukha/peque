@@ -25,6 +25,7 @@
   **/
 module peque.orm.tests.schema;
 
+private import std.conv: to;
 private import std.datetime: DateTime, SysTime, Date;
 private import std.json: JSONValue;
 private import std.process: environment;
@@ -35,7 +36,7 @@ private import std.uuid: UUID;
 private import peque.connection: Connection;
 private import peque.pg_type: PGType;
 private import peque.model:
-    model, field, primaryKey, many2one, pgType, OnDelete,
+    model, field, primaryKey, many2one, related, pgType, OnDelete,
     unique, check, pgDefault, pgNotNull,
     uniqueTogether, checkConstraint,
     index, uniqueIndex, ginIndex, gistIndex, hashIndex,
@@ -337,6 +338,227 @@ unittest {
     auto inserted = repo.insert(p);
     assert(inserted.id >= 1);
     assert(inserted.slug == "hello-world");
+}
+
+
+// ---------------------------------------------------------------------------
+// Foreign-key columns are indexed unless an index already serves them
+// ---------------------------------------------------------------------------
+
+@model("schema_fk_owner")
+struct FkOwner {
+    @primaryKey int id;
+}
+
+@model("schema_fk_cover")
+@uniqueTogether!("pairLead", "pairTail")
+@indexTogether!("groupLead", "other")
+struct FkCover {
+    @primaryKey                                       int          id;
+    @many2one!FkOwner                                 int          plain;
+    @many2one!FkOwner                                 Nullable!int nullablePlain;
+    @many2one!FkOwner @unique                         int          uniqueFk;
+    @many2one!FkOwner @index                          int          indexed;
+    @many2one!FkOwner @uniqueIndex                    int          uniqIndexed;
+    @many2one!FkOwner @index(name: "fk_cover_named")  int          named;
+    @many2one!FkOwner                                 int          pairLead;
+    @many2one!FkOwner                                 int          pairTail;
+    @many2one!FkOwner                                 int          groupLead;
+    @field                                            int          other;
+    @many2one!FkOwner @hashIndex                      int          hashed;
+    @many2one!FkOwner @uniqueIndex(where: "partial_uniq > 0") int  partialUniq;
+}
+
+// Occurrences of `needle` in the DDL, quotes stripped as in contains().
+private size_t countOf(string haystack, string needle) {
+    import std.algorithm.searching: count;
+    string bare;
+    foreach (char c; haystack) if (c != '"') bare ~= c;
+    return bare.count(needle);
+}
+
+unittest {
+    enum ddl = modelDDL!FkCover();
+    enum t = "schema_fk_cover";
+
+    // No index leads with the column: the default one is made, named as
+    // @index would name it.
+    foreach (col; ["plain", "nullable_plain", "pair_tail"])
+        assert(ddl.contains("CREATE INDEX IF NOT EXISTS idx_" ~ t ~ "_" ~ col ~
+                            " ON " ~ t ~ " (" ~ col ~ ");"), col ~ "\n" ~ ddl);
+
+    // A UNIQUE constraint or a leading column of a non-partial btree index
+    // already serves the lookup: no second index.
+    foreach (col; ["unique_fk", "pair_lead"])
+        assert(!ddl.contains("ON " ~ t ~ " (" ~ col ~ ")"), col ~ "\n" ~ ddl);
+    assert(!ddl.contains("ON " ~ t ~ " (group_lead);"), ddl);
+    foreach (col; ["indexed", "uniq_indexed", "named"])
+        assert(ddl.countOf("ON " ~ t ~ " (" ~ col ~ ");") == 1, col ~ "\n" ~ ddl);
+    assert(ddl.contains("fk_cover_named ON " ~ t ~ " (named);"), ddl);
+
+    // A hash index and a partial index do not serve every FK lookup, so the
+    // btree is made beside them.
+    assert(ddl.contains("hash_" ~ t ~ "_hashed ON " ~ t ~ " USING hash (hashed);"), ddl);
+    assert(ddl.contains("idx_" ~ t ~ "_hashed ON " ~ t ~ " (hashed);"), ddl);
+    assert(ddl.contains("idx_" ~ t ~ "_partial_uniq ON " ~ t ~ " (partial_uniq);"), ddl);
+}
+
+// What PostgreSQL itself reports: after modelDDL, every foreign key's column
+// leads a non-partial btree index on its table.
+unittest {
+    auto c = makeConn();
+    // Every table that references schema_fk_owner goes first.
+    c.exec("DROP TABLE IF EXISTS schema_fk_cover, schema_addcol, schema_fk_owner;");
+    c.exec(modelDDL!FkOwner());
+    c.exec(modelDDL!FkCover());
+    auto unindexed = c.exec(`
+        SELECT a.attname
+          FROM pg_constraint k
+          JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
+         WHERE k.conrelid = 'schema_fk_cover'::regclass AND k.contype = 'f'
+           AND NOT EXISTS (
+                 SELECT 1
+                   FROM pg_index i
+                   JOIN pg_class ic ON ic.oid = i.indexrelid
+                   JOIN pg_am am ON am.oid = ic.relam
+                  WHERE i.indrelid = k.conrelid AND i.indkey[0] = k.conkey[1]
+                    AND i.indpred IS NULL AND am.amname = 'btree')
+         ORDER BY 1`);
+    string[] cols;
+    foreach (i; 0 .. unindexed.ntuples) cols ~= unindexed.getValue!string(i, 0);
+    assert(cols.length == 0, "foreign keys without an index: " ~ cols.to!string);
+}
+
+// The default index is named like any other, so a name past PostgreSQL's
+// 63-byte limit is refused; an explicit @index(name:) on the field covers the
+// column and so replaces the default.
+@model("schema_fk_long_table_name_for_the_identifier_limit")
+struct FkLong {
+    @primaryKey int id;
+    @many2one!FkOwner int ownerOfThisRow;
+}
+
+@model("schema_fk_long_table_name_for_the_identifier_limit")
+struct FkLongNamed {
+    @primaryKey int id;
+    @many2one!FkOwner @index(name: "idx_fk_long_owner") int ownerOfThisRow;
+}
+
+// A partial @index on the column does not cover it, and the default index
+// would take the same derived name: the collision is refused, and naming the
+// partial index resolves it.
+@model("schema_fk_partial")
+struct FkPartial {
+    @primaryKey int id;
+    @many2one!FkOwner @index(where: "owner_id > 0") int ownerId;
+}
+
+@model("schema_fk_partial")
+struct FkPartialNamed {
+    @primaryKey int id;
+    @many2one!FkOwner @index(where: "owner_id > 0", name: "idx_fk_partial_positive") int ownerId;
+}
+
+unittest {
+    static assert(!__traits(compiles, { enum d = modelDDL!FkLong(); }));
+    enum named = modelDDL!FkLongNamed();
+    assert(named.countOf("(owner_of_this_row);") == 1, named);
+
+    static assert(!__traits(compiles, { enum d = modelDDL!FkPartial(); }));
+    enum partial = modelDDL!FkPartialNamed();
+    assert(partial.contains("idx_fk_partial_positive ON schema_fk_partial (owner_id) WHERE owner_id > 0;"), partial);
+    assert(partial.contains("idx_schema_fk_partial_owner_id ON schema_fk_partial (owner_id);"), partial);
+}
+
+
+// ---------------------------------------------------------------------------
+// addColumnSQL: one field's column, for a migration
+// ---------------------------------------------------------------------------
+
+@model("schema_addcol")
+struct AddColV1 {
+    @primaryKey int    id;
+    @field      string name;
+}
+
+@model("schema_addcol")
+struct AddColV2 {
+    @primaryKey                                int              id;
+    @field                                     string           name;
+    @field                                     Nullable!string  note;
+    @field @pgDefault("0") @check("hits >= 0") int              hits;
+    @field("ext_code") @unique                 Nullable!string  externalCode;
+    @many2one!(FkOwner, OnDelete.setNull)      Nullable!int     ownerId;
+    @related("ownerId")                        Nullable!FkOwner owner;
+    @field @index                              Nullable!int     rank;
+}
+
+unittest {
+    assert(addColumnSQL!(AddColV2, "note")() ==
+        `ALTER TABLE "schema_addcol" ADD COLUMN IF NOT EXISTS "note" TEXT;`);
+
+    // A D field name that is a column. Not its column name, not a relation
+    // field, not a name the model lacks.
+    static assert( __traits(compiles, addColumnSQL!(AddColV2, "externalCode")()));
+    static assert(!__traits(compiles, addColumnSQL!(AddColV2, "ext_code")()));
+    static assert(!__traits(compiles, addColumnSQL!(AddColV2, "owner")()));
+    static assert(!__traits(compiles, addColumnSQL!(AddColV2, "missing")()));
+
+    // A name that is one field's D name and another field's column is refused.
+    static assert( __traits(compiles, addColumnSQL!(AddColAmbiguous, "renamed")()));
+    static assert(!__traits(compiles, addColumnSQL!(AddColAmbiguous, "label")()));
+}
+
+@model("schema_addcol_ambiguous")
+struct AddColAmbiguous {
+    @primaryKey       int    id;
+    @field("label2")  string label;
+    @field("label")   string renamed;
+}
+
+// A table upgraded with addColumnSQL, then modelDDL for its indexes, matches
+// one created by modelDDL: columns, constraints with their names, indexes.
+unittest {
+    auto c = makeConn();
+
+    string[] catalog() {
+        string[] r;
+        foreach (q; [
+            `SELECT column_name || ' ' || data_type || ' ' || is_nullable || ' ' ||
+                    coalesce(column_default, '')
+               FROM information_schema.columns
+              WHERE table_name = 'schema_addcol' ORDER BY 1`,
+            `SELECT conname || ' ' || pg_get_constraintdef(oid) FROM pg_constraint
+              WHERE conrelid = 'schema_addcol'::regclass ORDER BY 1`,
+            `SELECT indexdef FROM pg_indexes WHERE tablename = 'schema_addcol' ORDER BY 1`]) {
+            auto res = c.exec(q);
+            foreach (i; 0 .. res.ntuples) r ~= res.getValue!string(i, 0);
+        }
+        return r;
+    }
+
+    c.exec("DROP TABLE IF EXISTS schema_addcol;");
+    c.exec(modelDDL!FkOwner());
+    c.exec(modelDDL!AddColV2());
+    auto fresh = catalog();
+
+    c.exec("DROP TABLE schema_addcol;");
+    c.exec(modelDDL!AddColV1());
+    c.exec("INSERT INTO schema_addcol (name) VALUES ('kept')");
+    static foreach (f; ["note", "hits", "externalCode", "ownerId", "rank"])
+        c.exec(addColumnSQL!(AddColV2, f)());
+    c.exec(modelDDL!AddColV2());
+    assert(catalog() == fresh, catalog().to!string ~ "\n" ~ fresh.to!string);
+
+    // Running the migration again changes nothing.
+    static foreach (f; ["note", "hits", "externalCode", "ownerId", "rank"])
+        c.exec(addColumnSQL!(AddColV2, f)());
+    assert(catalog() == fresh);
+
+    // The row from before the upgrade reads back through the new model.
+    auto rows = Repository!(AddColV2, Connection)(&c).findAll();
+    assert(rows.length == 1 && rows[0].name == "kept" && rows[0].hits == 0 &&
+           rows[0].note.isNull && rows[0].ownerId.isNull);
 }
 
 

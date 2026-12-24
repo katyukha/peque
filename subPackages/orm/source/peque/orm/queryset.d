@@ -681,6 +681,77 @@ unittest {
     assert(r("id",   ["name"]) == "_m.id");
 }
 
+/* The column of M an order term sorts by, as PostgreSQL names it, or "" when
+ * the term sorts by something else: a joined table's column, a name M does not
+ * have, an expression. No output names are passed: in a select!DTO a bare name
+ * that is an output may still be the column itself, and a term this calls M's
+ * column when it is not is caught by the server.
+ */
+private string _orderMainCol(M)(in Ordering ord) {
+    import std.algorithm.searching: startsWith;
+    import std.array: replace;
+    import std.ascii: toLower;
+
+    string e;
+    final switch (ord.kind) {
+        case OrderKind.raw:    return "";
+        case OrderKind.column: e = ord.expr; break;
+        case OrderKind.name:   e = _resolveOrderName!M(ord.expr); break;
+        case OrderKind.path:
+            if (indexOf(ord.expr, '.') >= 0) return "";
+            e = "_m." ~ _fieldColNameRuntime!M(ord.expr);
+            break;
+    }
+    if (!e.startsWith("_m.")) return "";
+    e = e[3 .. $];
+    if (e.length >= 2 && e[0] == '"') return e[1 .. $ - 1].replace(`""`, `"`);
+    // Unquoted: PostgreSQL folds ASCII letters only.
+    string col;
+    foreach (ch; e) col ~= toLower(ch);
+    return col;
+}
+
+/* Whether the ORDER BY terms start with every one of cols, in any order and
+ * possibly repeated, before any other term. Empty terms (orderBy("")) order
+ * nothing and are skipped; an orderByRaw term passes, for the server to check.
+ */
+private bool _orderLeadsWith(M)(in Ordering[] terms, in string[] cols) {
+    import std.algorithm.searching: all, canFind;
+
+    string[] seen;
+    foreach (ref ord; terms) {
+        if (ord.kind == OrderKind.raw) {
+            if (!ord.expr.length) continue;
+            return true;
+        }
+        immutable col = _orderMainCol!M(ord);
+        if (!cols.canFind(col)) break;
+        seen ~= col;
+    }
+    return cols.all!(c => seen.canFind(c));
+}
+
+unittest {
+    @model("qol") static struct Qol {
+        @primaryKey int id;
+        @field int a;
+        @field("B") int b;
+    }
+    alias leads = _orderLeadsWith!Qol;
+    auto n(string s) { return Ordering(OrderKind.name, s); }
+    auto raw(string s) { return Ordering(OrderKind.raw, s); }
+    assert( leads([n("a"), n("id")], ["a"]));
+    assert( leads([n(`"B"`), n("a"), n("id")], ["a", "B"]), "any order");
+    assert( leads([n("a"), n("a"), n(`"B"`)], ["a", "B"]), "repeated");
+    assert(!leads([n("id"), n("a")], ["a"]), "another term first");
+    assert(!leads([n("a")], ["a", "B"]), "one left out");
+    assert(!leads([n("b")], ["B"]), "unquoted b folds to b, not B");
+    assert(!leads([], ["a"]));
+    assert(!leads([raw("")], ["a"]), "orderBy(\"\") orders nothing");
+    assert( leads([raw("lower(x)")], ["a"]), "raw: the server checks");
+    assert(!leads([n("j0.a")], ["a"]), "a joined table's a");
+}
+
 // Resolve a single Ordering term to a SQL fragment, registering join(s) for
 // `path` terms via the same fjoins/idx used by where-predicate resolution.
 private string _resolveOrdering(M, JoinFields...)(
@@ -922,6 +993,13 @@ private struct _QSSet {
     PGValue[] params;     // bound values: exactly one unless isExpr
 }
 
+// A QuerySet's distinctOn!: empty sql when there is none.
+private struct _DistinctOn {
+    string   sql;      // `DISTINCT ON (_m."col", …) `
+    string[] cols;     // the columns, unquoted, for the ORDER BY check
+    string   fields;   // the D field names as written, for messages
+}
+
 
 // ---------------------------------------------------------------------------
 // QuerySet
@@ -958,6 +1036,7 @@ if (isModel!M && isQueryContext!Ctx) {
     private long         _limitVal  = -1;
     private long         _offsetVal = -1;
     private PrefetchFn[] _prefetches;
+    private _DistinctOn  _distinct;
 
     // Public because D instantiates template bodies at the call site, which
     // may be outside peque.orm — package(peque.orm) would fail there.
@@ -1171,6 +1250,89 @@ if (isModel!M && isQueryContext!Ctx) {
         return qs;
     }
 
+    /** One row per distinct value of these fields: `SELECT DISTINCT ON (…)`.
+      *
+      * The kept row is the first of its group in the ORDER BY, so the ORDER
+      * BY (explicit, or the model's @defaultOrder) must start with exactly
+      * these fields, in any order, and the terms after them choose the row:
+      * ---
+      * // The latest event of each device.
+      * repo.query().distinctOn!"deviceId".orderBy!("deviceId", "-createdAt").all();
+      * ---
+      * Anything else is refused with QueryClientError before the round trip.
+      * PostgreSQL itself rejects an ORDER BY that puts another term first
+      * (42P10), but with none at all, or one that leaves a field out, it keeps
+      * an arbitrary row of each group. An orderByRaw clause is passed through
+      * for the server to check. The ORDER BY is never reordered for you.
+      *
+      * Fields are D field names of M, checked at compile time; a relation
+      * path is not accepted. A second call replaces the first.
+      *
+      * all(), first(), select!DTO, asSubquery and aggregate! honour it and
+      * need the ORDER BY. count() and exists() honour it without one: each
+      * group yields one row whichever row it is. delete_(), update(),
+      * groupBy! and groupByRaw! refuse it.
+      **/
+    QuerySet!(M, Ctx, JoinFields) distinctOn(fields...)()
+    if (fields.length >= 1) {
+        static foreach (f; fields) {
+            static assert(is(typeof(f) == string),
+                "distinctOn!(…) takes D field names as string literals, got: " ~
+                typeof(f).stringof);
+            static assert(_fieldColName!(M, f)().length > 0,
+                "distinctOn! on " ~ M.stringof ~ " names '" ~ f ~ "', which is " ~
+                "not a column field on it." ~
+                (_fieldForColumnName!M(f).length
+                    ? " Did you mean '" ~ _fieldForColumnName!M(f) ~ "'?" : "") ~
+                " distinctOn! takes D field names of the queried model, not SQL " ~
+                "column names or relation paths. Fields: " ~ _modelFieldNames!M() ~ ".");
+        }
+        enum _DistinctOn _d = () {
+            _DistinctOn d;
+            string list;
+            static foreach (f; fields) {
+                if (list.length) { list ~= ", "; d.fields ~= ", "; }
+                list ~= "_m." ~ _fieldColName!(M, f)();
+                d.cols ~= _fieldColNameRaw!(M, f)();
+                d.fields ~= `"` ~ f ~ `"`;
+            }
+            d.sql = "DISTINCT ON (" ~ list ~ ") ";
+            return d;
+        }();
+        auto qs = this;
+        qs._distinct = _d;
+        return qs;
+    }
+
+    // The DISTINCT ON prefix of the SELECT list, "" without distinctOn!. With
+    // checkOrder, refused unless the effective ORDER BY starts with its
+    // columns: see distinctOn!.
+    private string _distinctPrefix(bool checkOrder)() {
+        if (!_distinct.sql.length) return "";
+        static if (checkOrder) {
+            enum Ordering[] _defTerms = _modelDefaultOrder!M;
+            enforce!QueryClientError(_orderLeadsWith!M(
+                    _orderByTerms.length ? _orderByTerms : _defTerms, _distinct.cols),
+                "distinctOn!(" ~ _distinct.fields ~ ") on " ~ M.stringof ~ ": the " ~
+                "ORDER BY must start with those fields, in any order, and the terms " ~
+                "after them choose which row of each group is kept. PostgreSQL " ~
+                "keeps an arbitrary row when the ORDER BY is missing or leaves one " ~
+                "of them out. For example: .orderBy!(" ~ _distinct.fields ~
+                ", \"-createdAt\").");
+        }
+        return _distinct.sql;
+    }
+
+    // A statement with no DISTINCT ON of its own would apply to every row of
+    // each group, not to the one row all() returns.
+    private void _rejectDistinctOn(string what) {
+        enforce!QueryClientError(!_distinct.sql.length,
+            what ~ " cannot be combined with distinctOn!(" ~ _distinct.fields ~
+            "): it would apply to every row of each group, not to the one row " ~
+            "all() returns. Select the kept rows first (asSubquery!\"id\"() with " ~
+            "the distinctOn!) and filter on that instead.");
+    }
+
     /** Accumulate a SET assignment for a partial / bulk UPDATE.
       *
       * fieldName must be a DB-column field on M (checked at compile time).
@@ -1316,6 +1478,7 @@ if (isModel!M && isQueryContext!Ctx) {
         qs2._limitVal       = _limitVal;
         qs2._offsetVal      = _offsetVal;
         qs2._prefetches     = _prefetches;
+        qs2._distinct       = _distinct;
         return qs2;
     }
 
@@ -1383,6 +1546,7 @@ if (isModel!M && isQueryContext!Ctx) {
     auto groupBy(groupFields...)()
     if (groupFields.length >= 1) {
         _assertGroupKeys!(M, groupFields)();
+        _rejectDistinctOn("groupBy!");
         return GroupedQuerySet!(typeof(this), groupFields)(this);
     }
 
@@ -1412,6 +1576,7 @@ if (isModel!M && isQueryContext!Ctx) {
       **/
     auto groupByRaw(string name, string expr)() {
         _assertRawGroupKey!(name, expr)();
+        _rejectDistinctOn("groupByRaw!");
         return GroupedQuerySet!(typeof(this), GroupExpr!(name, expr))(this);
     }
 
@@ -1529,7 +1694,7 @@ if (isModel!M && isQueryContext!Ctx) {
 
         // Build SELECT — main model columns (always prefixed with _m.)
         enum _mainSel = _prefixedSelectList!(M, "_m")();
-        string sql = "SELECT " ~ _mainSel;
+        string sql = "SELECT " ~ _distinctPrefix!true() ~ _mainSel;
 
         // Append aliased columns for each hydration join
         static if (JoinFields.length > 0) {
@@ -1628,11 +1793,12 @@ if (isModel!M && isQueryContext!Ctx) {
         _buildWhereFromArray(resolved, whereSQL, params);
 
         string sql;
-        if (_limitVal >= 0 || _offsetVal >= 0) {
-            // COUNT(*) ignores LIMIT/OFFSET applied to itself, so the bounded
-            // row set has to be materialised in a subquery and counted outside.
-            string inner = "SELECT 1 FROM " ~ ormTableName!M ~ " _m"
-                ~ joinsSQL ~ whereSQL;
+        if (_limitVal >= 0 || _offsetVal >= 0 || _distinct.sql.length) {
+            // COUNT(*) ignores LIMIT/OFFSET and DISTINCT ON applied to itself,
+            // so the row set has to be materialised in a subquery and counted
+            // outside.
+            string inner = "SELECT " ~ _distinctPrefix!false() ~ "1 FROM " ~
+                ormTableName!M ~ " _m" ~ joinsSQL ~ whereSQL;
             if (_limitVal  >= 0) inner ~= " LIMIT "  ~ to!string(_limitVal);
             if (_offsetVal >= 0) inner ~= " OFFSET " ~ to!string(_offsetVal);
             sql = "SELECT COUNT(*) FROM (" ~ inner ~ ") _cnt";
@@ -1679,12 +1845,13 @@ if (isModel!M && isQueryContext!Ctx) {
         _buildWhereFromArray(resolved, whereSQL, params);
 
         string sql;
-        if (_limitVal >= 0 || _offsetVal >= 0) {
-            // Aggregate over the bounded row set, as count() does: the bound has
-            // to be applied before the aggregate, not after it. ORDER BY is
-            // carried too — with a limit it decides WHICH rows are aggregated.
-            string inner = "SELECT * FROM " ~ ormTableName!M ~ " _m"
-                ~ joinsSQL ~ whereSQL;
+        if (_limitVal >= 0 || _offsetVal >= 0 || _distinct.sql.length) {
+            // Aggregate over the bounded row set, as count() does: the bound and
+            // the DISTINCT ON have to be applied before the aggregate, not after
+            // it. ORDER BY is carried too — with either it decides WHICH rows
+            // are aggregated.
+            string inner = "SELECT " ~ _distinctPrefix!true() ~ "* FROM " ~
+                ormTableName!M ~ " _m" ~ joinsSQL ~ whereSQL;
             if (orderBySql.length) inner ~= " ORDER BY " ~ orderBySql;
             if (_limitVal  >= 0)   inner ~= " LIMIT "  ~ to!string(_limitVal);
             if (_offsetVal >= 0)   inner ~= " OFFSET " ~ to!string(_offsetVal);
@@ -1715,8 +1882,8 @@ if (isModel!M && isQueryContext!Ctx) {
         // One row is enough to answer, but never more than limit() allows —
         // .limit(0) must come back false rather than "there is a row".
         immutable long probe = (_limitVal >= 0 && _limitVal < 1) ? _limitVal : 1;
-        string sql = "SELECT 1 FROM " ~ ormTableName!M ~ " _m"
-            ~ joinsSQL ~ whereSQL ~ " LIMIT " ~ to!string(probe);
+        string sql = "SELECT " ~ _distinctPrefix!false() ~ "1 FROM " ~
+            ormTableName!M ~ " _m" ~ joinsSQL ~ whereSQL ~ " LIMIT " ~ to!string(probe);
         if (_offsetVal >= 0) sql ~= " OFFSET " ~ to!string(_offsetVal);
         return _ctx.execParams(sql, params).ntuples > 0;
     }
@@ -1763,8 +1930,8 @@ if (isModel!M && isQueryContext!Ctx) {
         PGValue[] params;
         _buildWhereFromArray(resolved, whereSQL, params);
 
-        string sql = "SELECT _m." ~ _col ~ " FROM " ~ ormTableName!M ~ " _m"
-            ~ joinsSQL ~ whereSQL;
+        string sql = "SELECT " ~ _distinctPrefix!true() ~ "_m." ~ _col ~ " FROM " ~
+            ormTableName!M ~ " _m" ~ joinsSQL ~ whereSQL;
         if (orderBySql.length) sql ~= " ORDER BY " ~ orderBySql;
         if (_limitVal  >= 0) sql ~= " LIMIT "  ~ to!string(_limitVal);
         if (_offsetVal >= 0) sql ~= " OFFSET " ~ to!string(_offsetVal);
@@ -1808,6 +1975,7 @@ if (isModel!M && isQueryContext!Ctx) {
       **/
     long delete_() {
         _rejectLimitOffset("delete_()");
+        _rejectDistinctOn("delete_()");
         _requireFilter("delete_()");
         Predicate[] resolved;
         string joinsSQL, orderBySql;
@@ -1854,6 +2022,7 @@ if (isModel!M && isQueryContext!Ctx) {
     long update() {
         enforce!QueryClientError(_sets.length > 0, "update() called with no set!() assignments");
         _rejectLimitOffset("update()");
+        _rejectDistinctOn("update()");
         _requireFilter("update()");
 
         Predicate[] resolved;
@@ -1993,7 +2162,7 @@ if (isModel!M && isQueryContext!Ctx) {
         PGValue[] params;
         _buildWhereFromArray(resolved, whereSQL, params);
 
-        string sql = "SELECT " ~ selList ~ fromClause ~ whereSQL;
+        string sql = "SELECT " ~ _distinctPrefix!true() ~ selList ~ fromClause ~ whereSQL;
 
         if (orderBySql.length) sql ~= " ORDER BY " ~ orderBySql;
 

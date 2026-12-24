@@ -66,6 +66,8 @@ template isModel(M) {
   *  - insertMany(M[])      → M[]         (single round-trip, all PKs assigned)
   *  - upsert(ref M)        → M           (INSERT or ON CONFLICT (pk) DO UPDATE)
   *  - upsert!("f")(ref M)  → M           (INSERT or ON CONFLICT (f) DO UPDATE)
+  *  - getOrCreate!(Target.columns!("f"))(ref M)
+  *                         → GetOrCreateResult!M  (the stored row, and `created`)
   *  - update(ref M)        → void
   *  - deleteById(id)       → void
   *  - deleteByRec(M)       → void        (record-based; extracts PK internally)
@@ -303,6 +305,78 @@ if (isModel!M && isQueryContext!Ctx) {
                 `_ctx.execParams(_sql, ` ~ buildInsertValueExpr!M() ~ `)`
             ).getRow(0).as!M;
         }
+    }
+
+    /** The row whose target fields equal record's, inserted when there is none.
+      *
+      * ---
+      * auto r = repo.getOrCreate!(Target.columns!"email")(user);
+      * if (r.created) welcome(r.record);
+      * ---
+      *
+      * The insert is `ON CONFLICT (target) DO NOTHING`, so a concurrent caller
+      * with the same key cannot make it fail. On a conflict the existing row is
+      * read back by the target fields, with the partial unique index's
+      * predicate when the target is one, and is returned with `created` false:
+      * its values, not record's. Only `Target.columns!` is accepted, because
+      * the read-back needs the columns.
+      *
+      * A NULL key field is matched with `IS NULL`, which is what conflicted
+      * under a `NULLS NOT DISTINCT` index; under the default NULLS DISTINCT a
+      * NULL key never conflicts, and every call inserts.
+      *
+      * When the read-back finds no row, this throws `QueryClientError`. In READ
+      * COMMITTED, the default, the conflicting row was deleted between the two
+      * statements, and calling again is the answer; it also happens every time
+      * when a row-level security policy hides the row from this role.
+      *
+      * In a REPEATABLE READ or SERIALIZABLE transaction a conflicting row that
+      * was committed after the snapshot makes the insert fail with
+      * `SerializationError` (SQLSTATE 40001): retry the transaction.
+      *
+      * As with insert(), `applyDefaults()` runs first, once, and the key it
+      * leaves is the one inserted and read back.
+      **/
+    GetOrCreateResult!M getOrCreate(Tgt)(ref M record) {
+        static assert(is(Tgt == TargetColumns!f, f...),
+            "getOrCreate on " ~ M.stringof ~ " needs Target.columns!(…): the " ~
+            "existing row is read back by those fields, and " ~ Tgt.stringof ~
+            " names none.");
+        import peque.converter: PGValue, convertToPG;
+        import peque.exception: QueryClientError;
+
+        enum _pred = _partialUniqueIndexPred!(M, _targetCols!Tgt());
+        enum _ins  = _insertHead!false() ~ " ON CONFLICT" ~ _conflictTargetSQL!Tgt() ~
+                     " DO NOTHING RETURNING " ~ _crudSel;
+
+        static if (__traits(hasMember, M, "applyDefaults"))
+            record.applyDefaults();
+
+        auto ins = mixin(`_ctx.execParams(_ins, ` ~ buildInsertValueExpr!M() ~ `)`);
+        if (ins.ntuples) return GetOrCreateResult!M(ins.getRow(0).as!M, true);
+
+        PGValue[] keys;
+        string where;
+        static foreach (f; Tgt._targetFields) {{
+            auto v = convertToPG(__traits(getMember, record, f));
+            if (where.length) where ~= " AND ";
+            if (v.isNull) {
+                where ~= _fieldColName!(M, f)() ~ " IS NULL";
+            } else {
+                keys ~= v;
+                where ~= _fieldColName!(M, f)() ~ " = $" ~ keys.length.to!string;
+            }
+        }}
+        static if (_pred.length) where ~= " AND (" ~ _pred ~ ")";
+        auto found = _ctx.execParams(
+            "SELECT " ~ _crudSel ~ " FROM " ~ _crudTable ~ " WHERE " ~ where, keys);
+        if (found.ntuples) return GetOrCreateResult!M(found.getRow(0).as!M, false);
+
+        throw new QueryClientError(
+            "getOrCreate on " ~ M.stringof ~ ": the insert conflicted with a row " ~
+            "that the read-back by " ~ Tgt._targetFields.to!string ~ " could not " ~
+            "find. Either it was deleted concurrently, and calling again will " ~
+            "create it, or a row-level security policy hides it from this role.");
     }
 
     // EXCLUDED SET clause covering every non-PK column that is not part of the
